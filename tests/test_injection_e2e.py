@@ -25,6 +25,7 @@ from hurra_cynthion.injection_wire import (
     INJ_MAP_FLAG_NATIVE_ONLY,
     INJ_MAP_STATUS_ERROR_NONE,
     INJ_MAP_STATUS_STATUS_COMMIT_ACCEPTED,
+    INJ_RELATIVE_FLAG_WHEEL,
     INJ_RELATIVE_FLAG_X,
     INJ_TYPE_ABSOLUTE,
     INJ_TYPE_DESCRIPTOR_FRAGMENT,
@@ -1588,5 +1589,108 @@ def test_a_burst_of_pad_commands_inside_one_frame_all_commit_without_a_sof() -> 
 
         await push_report(ctx, plane, bytes([0x00, 50, 60, 0x00]))
         assert await drain_output(ctx, plane, 4) == bytes([0x00, 50, 60, 0x00])
+
+    run_simulation(bench)
+
+
+async def _wait_until_unstaged(ctx, valid, what: str) -> None:
+    for _ in range(7_500):
+        if not ctx.get(valid):
+            return
+        await ctx.tick("usb")
+    raise AssertionError(f"{what} was still staged after one slot")
+
+
+def test_a_fresh_command_on_an_empty_map_is_dropped_not_left_staged() -> None:
+    # A zero-layout map is never scanned, so before the engine gave the verdict
+    # in CAPTURE a command carrying its generation sat in the one-deep queue,
+    # and the MAP_BEGIN that would recover the link waited behind it.
+    async def bench(ctx, harness) -> None:
+        plane = harness.plane
+        await initialize(ctx, plane)
+        await commit_empty_map(
+            ctx,
+            harness,
+            descriptor_generation=ctx.get(harness.store.descriptor_generation),
+            map_generation=5,
+        )
+        before = ctx.get(plane.invalid_rx_count)
+        for sequence in (0x10, 0x11):
+            await drive_relative(ctx, plane, x=10, sequence=sequence, map_generation=5)
+            await _wait_until_unstaged(ctx, plane.engine.relative_valid, "RELATIVE")
+            await ctx.tick("usb")
+        assert ctx.get(plane.invalid_rx_count) == before + 2
+        assert ctx.get(plane.command_commit_count) == 0
+
+    run_simulation(bench)
+
+
+def test_a_zero_relative_to_a_still_mouse_is_acked_not_dropped() -> None:
+    # The scan used to skip a RELATIVE whose flagged fields were all zero, so
+    # it was declared unserved and dropped, although the native path acks it.
+    async def bench(ctx, harness) -> None:
+        plane = harness.plane
+        await initialize(ctx, plane)
+        await commit_map(
+            ctx,
+            harness,
+            relative_x_entry(descriptor_generation=ctx.get(harness.store.descriptor_generation)),
+        )
+        before = ctx.get(plane.invalid_rx_count)
+        await drive_relative(ctx, plane, x=0, sequence=0x21)
+        assert await drain_output(ctx, plane, 1) == bytes([0])
+        await _wait_until_unstaged(ctx, plane.engine.relative_valid, "zero RELATIVE")
+        assert ctx.get(plane.command_commit_count) == 1
+        assert ctx.get(plane.invalid_rx_count) == before
+
+    run_simulation(bench)
+
+
+def test_a_residual_that_never_drains_does_not_flood_or_hide_an_unservable_command() -> None:
+    # A wheel residual on an X-only layout never drains, so its slot is always
+    # pending. Scans run for an offered command used to stop at that slot every
+    # time: reports went out back to back at relay speed and the scan never
+    # reached the verdict for a command no layout carries.
+    async def bench(ctx, harness) -> None:
+        plane = harness.plane
+        await initialize(ctx, plane)
+        await commit_map(
+            ctx,
+            harness,
+            relative_x_entry(descriptor_generation=ctx.get(harness.store.descriptor_generation)),
+        )
+        ctx.set(plane.output_ready, 1)
+
+        async def relative(sequence: int, endpoint: int, flags: int, x: int, wheel: int) -> None:
+            payload = RelativePayload(
+                lease_generation=1,
+                map_generation=1,
+                command_sequence=sequence,
+                target_frame=0,
+                interface_number=0,
+                endpoint_number=endpoint,
+                report_id=0,
+                flags=flags,
+                x=x,
+                y=0,
+                wheel=wheel,
+                pan=0,
+                hold_reports=0,
+            ).to_bytes()
+            await send_rx(ctx, plane, INJ_TYPE_RELATIVE, payload, sequence=sequence)
+
+        await relative(0x20, 1, INJ_RELATIVE_FLAG_WHEEL, 0, 5)
+        await _wait_until_unstaged(ctx, plane.engine.relative_valid, "wheel RELATIVE")
+        before = ctx.get(plane.invalid_rx_count)
+
+        await relative(0x21, 2, INJ_RELATIVE_FLAG_X, 10, 0)
+        reports = 0
+        for _ in range(20_000):  # no SOF: residuals must not move at all
+            if ctx.get(plane.output_valid) and ctx.get(plane.output_last):
+                reports += 1
+            await ctx.tick("usb")
+        assert reports == 0
+        assert not ctx.get(plane.engine.relative_valid)
+        assert ctx.get(plane.invalid_rx_count) == before + 1
 
     run_simulation(bench)

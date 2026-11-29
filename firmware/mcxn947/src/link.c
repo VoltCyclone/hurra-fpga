@@ -1635,7 +1635,8 @@ static const hid_layout_field_t *layout_channel(const hid_layout_t *layout, uint
     return NULL;
 }
 
-bool link_inject_request_absolute(uint8_t mask, const int16_t normalized[LINK_PAD_CHANNELS])
+bool link_inject_request_absolute(uint8_t mask, const int16_t normalized[LINK_PAD_CHANNELS],
+                                  bool expect_hold)
 {
     int16_t scaled[LINK_PAD_CHANNELS];
     const uint32_t was_enabled = link_retire_irq_mask();
@@ -1653,7 +1654,7 @@ bool link_inject_request_absolute(uint8_t mask, const int16_t normalized[LINK_PA
                                                   field->logical_maximum);
         }
     }
-    const bool queued = inj_session_request_absolute(&s_inj, mask, scaled);
+    const bool queued = inj_session_request_absolute(&s_inj, mask, scaled, expect_hold);
     link_retire_irq_restore(was_enabled);
     return queued;
 }

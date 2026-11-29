@@ -394,10 +394,11 @@ static bool km_ready(void *ctx)
     return link_inject_ready();
 }
 
-static bool km_absolute(void *ctx, uint8_t mask, const int16_t normalized[KMCMD_PAD_CHANNELS])
+static bool km_absolute(void *ctx, uint8_t mask, const int16_t normalized[KMCMD_PAD_CHANNELS],
+                        bool expect_hold)
 {
     (void)ctx;
-    return link_inject_request_absolute(mask, normalized);
+    return link_inject_request_absolute(mask, normalized, expect_hold);
 }
 
 static bool km_absolute_hold(void *ctx, uint32_t ms)

@@ -388,20 +388,12 @@ class ReportInjectionEngine(Elaboratable):
             & (self.relative_interface == state_record.interface_number)
             & (self.relative_endpoint == state_record.endpoint_number)
             & (self.relative_report_id == state_record.report_id)
-            & (
-                (((self.relative_flags & INJ_RELATIVE_FLAG_X) != 0) & (self.relative_x != 0))
-                | (((self.relative_flags & INJ_RELATIVE_FLAG_Y) != 0) & (self.relative_y != 0))
-                | (
-                    ((self.relative_flags & INJ_RELATIVE_FLAG_WHEEL) != 0)
-                    & (self.relative_wheel != 0)
-                )
-                | (((self.relative_flags & INJ_RELATIVE_FLAG_PAN) != 0) & (self.relative_pan != 0))
-            )
         )
         # Deliberately not compared against the current state: a command that
         # changes nothing still needs a report transaction to be acked, or it
-        # blocks the plane's RX queue until the device next moves. (A zero
-        # RELATIVE is excluded above; the firmware never sends one.)
+        # blocks the plane's RX queue until the device next moves. That
+        # includes a zero RELATIVE: excluding it here made the scan declare it
+        # unserved, and the plane dropped a command the native path would ack.
         scan_incoming_button = (
             self.button_valid
             & (self.button_interface == state_record.interface_number)
@@ -510,6 +502,13 @@ class ReportInjectionEngine(Elaboratable):
         output_started = Signal()
         emit_native = Signal()
         deferred_sof = Signal()
+        # A scan for an offered command, as distinct from a frame's scan. It
+        # only stops at slots the command targets: residual motion and click
+        # releases are paced once per SOF, and a slot with work that never
+        # drains (a residual on an axis no field carries) would otherwise win
+        # every command scan, flooding reports and withholding the verdict.
+        command_scan_due = Signal()
+        scan_periodic = Signal()
         state_write_click_release_target = Signal(32)
         state_write_click_restore = Signal(64)
 
@@ -937,7 +936,7 @@ class ReportInjectionEngine(Elaboratable):
         with m.If(~any_command_valid | self.command_unserved):
             m.d.usb += command_scanned.eq(0)
         with m.Elif(~command_scanned):
-            m.d.usb += deferred_sof.eq(1)
+            m.d.usb += command_scan_due.eq(1)
 
         with m.FSM(domain="usb"):
             with m.State("CAPTURE"):
@@ -968,7 +967,7 @@ class ReportInjectionEngine(Elaboratable):
                     with m.Else():
                         m.next = "CAPTURE_REST"
                 with m.Elif(
-                    (self.sof_tick | deferred_sof)
+                    (self.sof_tick | deferred_sof | command_scan_due)
                     & store.active_valid
                     & (state_valid != 0)
                     # A zero-layout map has nothing to scan, and the scan's
@@ -978,6 +977,8 @@ class ReportInjectionEngine(Elaboratable):
                     m.d.comb += state_memory_read_address.eq(0)
                     m.d.usb += [
                         deferred_sof.eq(0),
+                        command_scan_due.eq(0),
+                        scan_periodic.eq(self.sof_tick | deferred_sof),
                         scan_command_held.eq(any_command_valid),
                         command_scanned.eq(any_command_valid),
                         stationary_scan_index.eq(0),
@@ -989,6 +990,19 @@ class ReportInjectionEngine(Elaboratable):
                         snapshot_entry_count.eq(store.active_entry_count),
                     ]
                     m.next = "STATIONARY_SCAN"
+                with m.Elif(
+                    any_command_valid
+                    & ~self.command_unserved
+                    & store.active_valid
+                    & (store.active_layout_count == 0)
+                    & ~seed_restart
+                    & ~store.activated
+                ):
+                    # A zero-layout map is never scanned, so nothing else
+                    # would give its commands a verdict, and one would sit in
+                    # the plane's RX queue until the session dropped. The
+                    # guard on the pulse keeps one command from taking two.
+                    m.d.usb += self.command_unserved.eq(1)
                 with m.Elif(seed_restart):
                     m.d.usb += [
                         seed_restart.eq(0),
@@ -999,7 +1013,7 @@ class ReportInjectionEngine(Elaboratable):
                     with m.If(~store.active_valid | (seed_index >= store.active_layout_count)):
                         # One more scan with the walk finished, so a command
                         # no layout carries gets its verdict now.
-                        m.d.usb += [seed_pending.eq(0), deferred_sof.eq(1)]
+                        m.d.usb += [seed_pending.eq(0), command_scan_due.eq(1)]
                     with m.Else():
                         m.d.comb += state_memory_read_address.eq(seed_index[:4])
                         m.next = "SEED_CHECK"
@@ -1092,12 +1106,12 @@ class ReportInjectionEngine(Elaboratable):
                     # Residuals ride native reports on a NATIVE_ONLY layout; every
                     # command kind still acks.
                     stationary_predicate_motion_q.eq(
-                        scan_motion_pending & ~store.active_native_only
+                        scan_motion_pending & ~store.active_native_only & scan_periodic
                     ),
                     stationary_predicate_relative_q.eq(scan_relative_pending),
                     stationary_predicate_button_q.eq(scan_button_pending),
                     stationary_predicate_mask_q.eq(scan_mask_pending),
-                    stationary_predicate_click_q.eq(scan_click_pending),
+                    stationary_predicate_click_q.eq(scan_click_pending & scan_periodic),
                     stationary_predicate_absolute_q.eq(scan_absolute_pending),
                     stationary_predicate_clear_q.eq(scan_clear_pending),
                     stationary_predicate_last_q.eq(scan_last),

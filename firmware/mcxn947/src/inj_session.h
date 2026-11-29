@@ -310,9 +310,13 @@ bool inj_session_request_physical_mask(inj_session_t *s, uint64_t button_mask);
 // link sink, which has the layout); a clear bit releases the channel and its
 // value is ignored. Channels the layout does not map are dropped from the mask
 // and counted in axis_drops. Mask 0 is a real command: it is how every channel
-// is released. Refused unless the adopted layout is a pad.
+// is released. Refused unless the adopted layout is a pad. With `expect_hold`
+// it is also refused once the pad.hold timer has stopped running: the caller
+// built the vector on a hold that has since been released (or is about to
+// be), and queueing it would re-hold those channels with no timer.
 bool inj_session_request_absolute(inj_session_t *s, uint8_t mask,
-                                  const int16_t values[INJ_SESSION_PAD_CHANNELS]);
+                                  const int16_t values[INJ_SESSION_PAD_CHANNELS],
+                                  bool expect_hold);
 
 // Arm (or with 0, disarm) the release timer: after `slots` retired slots
 // (125 us each) fill_tx emits an ABSOLUTE with mask 0 on its own. Refused

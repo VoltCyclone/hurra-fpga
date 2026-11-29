@@ -100,7 +100,10 @@ static bool sink_ready(void *ctx)
     return g_ready;
 }
 
-static bool sink_absolute(void *ctx, uint8_t mask, const int16_t normalized[KMCMD_PAD_CHANNELS])
+static bool g_abs_expect_hold[SINK_MAX];
+
+static bool sink_absolute(void *ctx, uint8_t mask, const int16_t normalized[KMCMD_PAD_CHANNELS],
+                          bool expect_hold)
 {
     (void)ctx;
     if (g_refuse_after == 0u) {
@@ -110,6 +113,7 @@ static bool sink_absolute(void *ctx, uint8_t mask, const int16_t normalized[KMCM
     if (g_abs_count < SINK_MAX) {
         g_abs_masks[g_abs_count] = mask;
         memcpy(g_abs_values[g_abs_count], normalized, sizeof(g_abs_values[0]));
+        g_abs_expect_hold[g_abs_count] = expect_hold;
         g_abs_count++;
     }
     g_abs_hold_active = false;  // a new ABSOLUTE cancels the hold timer
@@ -502,6 +506,13 @@ static void test_segments_subdivide(void)
     drain();
     assert(g_step_count >= 8u);
     assert(total_dx() == 40);
+
+    // Not an exact multiple: rounding the step up drained 65 in 33 steps.
+    setup();
+    line("km.move(65,0,64)");
+    drain();
+    assert(g_step_count >= 64u);
+    assert(total_dx() == 65);
 }
 
 // Bezier control points are accepted (a real MAKCU host sends them) but the
@@ -757,6 +768,49 @@ static void test_timed_click_on_a_held_button_leaves_it_releasable(void)
     assert(g_mask_count == 1u);
     assert(line("km.left(0)") == KMCMD_HANDLED);
     assert(g_mask_count == 1u);
+}
+
+// After a silent release (km.left(2)) the FPGA still holds the button, and
+// that held mask is what the engine restores when a timed click expires. The
+// sent mirror has to follow the FPGA, not the host's mirror, or the later
+// release is acked with no frame and the button stays down.
+static void test_timed_click_after_a_silent_release_restores_the_sent_mask(void)
+{
+    setup();
+    kmcmd_set_reports_per_ms(8u);
+    assert(line("km.left(1)") == KMCMD_HANDLED);
+    assert(line("km.left(2)") == KMCMD_HANDLED);
+    assert(line("km.click(2,1,50)") == KMCMD_HANDLED);
+    drain();
+    const uint32_t before = g_mask_count;
+    assert(line("km.left(0)") == KMCMD_HANDLED);
+    assert(g_mask_count == before + 1u);
+    assert(g_mask_writes[g_mask_count - 1u] == 0u);
+}
+
+// A click that arrives while the previous click's release is still queued
+// must not drop that release.
+static void test_click_keeps_the_previous_clicks_release(void)
+{
+    setup();
+    assert(line("km.click(1)") == KMCMD_HANDLED);
+    (void)kmcmd_step();
+    assert(g_mask_count == 1u && g_mask_writes[0] == KMCMD_BUTTON_LEFT);
+    assert(line("km.click(2)") == KMCMD_HANDLED);
+    drain();
+    assert(g_mask_count == 4u);
+    assert(g_mask_writes[1] == 0u);
+    assert(g_mask_writes[2] == KMCMD_BUTTON_RIGHT);
+    assert(g_mask_writes[3] == 0u);
+}
+
+// Saturation floors at -INT32_MAX so a budget can always be negated.
+static void test_negative_budget_saturates_negatable(void)
+{
+    setup();
+    assert(line("km.move(-2147483647,0)") == KMCMD_HANDLED);
+    assert(line("km.move(-2147483647,0)") == KMCMD_HANDLED);
+    assert(kmcmd_pending_counts() == 2147483647u);
 }
 
 // Budgets are int32. Two maximal moves, or a maximal move with a segment
@@ -1424,6 +1478,9 @@ int main(void)
     test_pad_hold_arms_the_sink_timer_and_clears_the_mirror();
     test_pad_setter_during_hold_keeps_the_other_channels();
     test_timed_click_on_a_held_button_leaves_it_releasable();
+    test_timed_click_after_a_silent_release_restores_the_sent_mask();
+    test_click_keeps_the_previous_clicks_release();
+    test_negative_budget_saturates_negatable();
     test_huge_move_budgets_saturate();
     test_pad_getters_answer_the_held_state();
     test_pad_and_mouse_refusal_matrix();

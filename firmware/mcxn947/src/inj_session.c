@@ -149,7 +149,6 @@ void inj_session_set_link(inj_session_t *s, bool up)
         s->req_pending = INJ_SESSION_REQ_NONE;
         s->abs_release_slots = 0u;
         s->abs_release_due = false;
-    s->abs_release_due = false;
         return;
     }
     if (s->phase == INJ_PHASE_WAIT_LINK) {
@@ -258,8 +257,12 @@ void inj_session_observe_map_status(inj_session_t *s, const inj_map_status_paylo
         s->maps_committed++;
         s->consecutive_rejections = 0u;
         s->phase = INJ_PHASE_INJECTING;
-    } else if (status->status == INJ_MAP_STATUS_STATUS_REJECTED ||
-               status->status == INJ_MAP_STATUS_STATUS_ABORTED) {
+    } else if ((status->status == INJ_MAP_STATUS_STATUS_REJECTED ||
+                status->status == INJ_MAP_STATUS_STATUS_ABORTED) &&
+               status->map_generation == s->map_generation) {
+        // The FPGA echoes the generation of the upload it judged. A late
+        // answer for one that timed out names an older generation and would
+        // otherwise abort the upload now waiting, and count toward backoff.
         s->map_rejections++;
         s->last_map_error = status->error;
         s->last_map_error_entry = status->entry_index;
@@ -501,13 +504,19 @@ bool inj_session_request_physical_mask(inj_session_t *s, uint64_t button_mask)
 }
 
 bool inj_session_request_absolute(inj_session_t *s, uint8_t mask,
-                                  const int16_t values[INJ_SESSION_PAD_CHANNELS])
+                                  const int16_t values[INJ_SESSION_PAD_CHANNELS],
+                                  bool expect_hold)
 {
     if (s->device_class != INJ_DEVICE_CLASS_PAD) {
         s->requests_refused++;  // a mouse map has no absolute entries
         return false;
     }
     if (!request_slot_free(s)) {
+        return false;
+    }
+    if (expect_hold && s->abs_release_slots == 0u) {
+        // The timer ran out after kmcmd read it. A release that is due but not
+        // yet sent counts as ended too: this request would cancel it.
         return false;
     }
     s->abs_release_slots = 0u;
@@ -610,6 +619,18 @@ bool inj_session_fill_tx(inj_session_t *s, uint8_t slot[INJ_FRAME_SIZE])
                 s->abs_release_due = true;
             }
         }
+        // pad.hold's release goes out in the first slot after the timer runs
+        // out, ahead of a queued request, which keeps its place for the next
+        // slot. Behind requests, steady pad.btn traffic held the axes for as
+        // long as it lasted. (A queued ABSOLUTE cleared the timer when it was
+        // accepted, so it never meets a due release here.)
+        if (s->abs_release_due) {
+            static const int16_t released[INJ_SESSION_PAD_CHANNELS] = {0};
+            s->abs_release_due = false;
+            emit_absolute(s, slot, 0u, released);
+            s->absolute_releases++;
+            return true;
+        }
         // A queued one-shot goes out ahead of the drift and without waiting out
         // the pace period: it is a step of a bounded budget whose caller is
         // draining it, not a rate.
@@ -685,16 +706,6 @@ bool inj_session_fill_tx(inj_session_t *s, uint8_t slot[INJ_FRAME_SIZE])
             }
             emit_relative(s, slot, flags, s->req_x, s->req_y, s->req_wheel, s->req_pan);
             s->requests_sent++;
-            return true;
-        }
-
-        // pad.hold's release, in the first slot no request took after the
-        // timer ran out.
-        if (s->abs_release_due) {
-            static const int16_t released[INJ_SESSION_PAD_CHANNELS] = {0};
-            s->abs_release_due = false;
-            emit_absolute(s, slot, 0u, released);
-            s->absolute_releases++;
             return true;
         }
 

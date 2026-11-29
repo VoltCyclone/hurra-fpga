@@ -63,7 +63,11 @@ static int32_t s_step_cap;
 // Pending click. `s_click_release_pending` is the second half of a click whose
 // release this module drives itself; a click given an explicit hold instead
 // leaves the release to the engine's hold_reports and queues no second half.
+// The release clears `s_click_release_mask`, the buttons that press put down,
+// not `s_click_mask`: a new km.click can replace the mask before the old
+// release has gone out.
 static uint32_t s_click_mask;
+static uint32_t s_click_release_mask;
 static uint32_t s_click_remaining;
 static uint32_t s_click_hold;
 static bool s_click_release_pending;
@@ -97,15 +101,16 @@ static bool is_space(char c)
 }
 
 // A budget that saturates still drains in the direction it was asked for; one
-// that wraps drains the other way.
+// that wraps drains the other way. The floor is -INT32_MAX, not INT32_MIN, so
+// every budget can still be negated (kmcmd_pending_counts, abs32).
 static int32_t sat_add32(int32_t a, int32_t b)
 {
     const int64_t sum = (int64_t)a + (int64_t)b;
     if (sum > INT32_MAX) {
         return INT32_MAX;
     }
-    if (sum < INT32_MIN) {
-        return INT32_MIN;
+    if (sum < -INT32_MAX) {
+        return -INT32_MAX;
     }
     return (int32_t)sum;
 }
@@ -609,9 +614,11 @@ static void handle_move(reply_t *reply, const char *name, const int32_t *args, u
         if (abs32(args[1]) > widest) {
             widest = abs32(args[1]);
         }
-        // Ceiling division without forming widest + segments - 1, which
-        // overflows for a displacement near INT32_MAX.
-        const int32_t per_segment = widest / segments + ((widest % segments) != 0 ? 1 : 0);
+        // Floor division: a step of at most widest / segments takes at least
+        // `segments` steps. Rounding up (65 over 64 segments gave a cap of 2)
+        // drained in fewer steps than were asked for. Below 1 the field bound
+        // stands, and a short move simply takes |widest| steps.
+        const int32_t per_segment = widest / segments;
         if (per_segment >= 1 && per_segment < cap) {
             cap = per_segment;
         }
@@ -767,10 +774,11 @@ static void handle_click(reply_t *reply, const char *name, const int32_t *args, 
         return;
     }
 
+    // A release still owed by the previous click stays queued and goes out
+    // first; dropping it left that button pressed on the host.
     s_click_mask = bit;
     s_click_remaining = repeats;
     s_click_hold = hold;
-    s_click_release_pending = false;
     note_accepted();
     emit_ack(reply, name, args, count);
 }
@@ -850,7 +858,10 @@ static bool send_absolute(reply_t *reply, const char *name, const int32_t *args,
         emit_ack(reply, name, args, count);
         return true;
     }
-    if (s_ops.absolute == NULL || !s_ops.absolute(s_ops.ctx, s_abs_mask, s_abs_values)) {
+    // resolve_pad_hold() ran just before, so a pending hold here is one the
+    // sink reported as running; the sink checks it still is as it enqueues.
+    if (s_ops.absolute == NULL ||
+        !s_ops.absolute(s_ops.ctx, s_abs_mask, s_abs_values, s_abs_hold_pending)) {
         s_abs_mask = previous_mask;
         memcpy(s_abs_values, previous_values, sizeof(s_abs_values));
         s_dropped++;
@@ -1138,7 +1149,7 @@ bool kmcmd_step(void)
             return false;
         }
         if (s_click_release_pending) {
-            const uint32_t mask = s_buttons & ~s_click_mask;
+            const uint32_t mask = s_buttons & ~s_click_release_mask;
             if (!s_ops.buttons(s_ops.ctx, mask, 0u)) {
                 s_dropped++;
                 return false;
@@ -1149,6 +1160,7 @@ bool kmcmd_step(void)
             return true;
         }
         const uint32_t before = s_buttons;
+        const uint32_t before_sent = s_buttons_sent;
         const uint32_t mask = s_buttons | s_click_mask;
         if (!s_ops.buttons(s_ops.ctx, mask, s_click_hold)) {
             s_dropped++;
@@ -1160,15 +1172,18 @@ bool kmcmd_step(void)
         // With an explicit hold the engine's hold_reports drives the release
         // (injection.py arms a click-release target from it), so queueing one
         // here would cut the press short. Without one we owe the release.
+        s_click_release_mask = s_click_mask;
         s_click_release_pending = (s_click_hold == 0u);
         if (s_click_hold != 0u) {
             // The engine restores the pre-click mask when the hold expires, so
             // that is what the sink will be holding -- including the clicked
             // button itself if it was already down. Clearing the bit instead
             // left a held button pressed on the FPGA with a mirror that acked
-            // its release without sending one.
+            // its release without sending one. The engine restores the mask
+            // it held (`s_buttons_sent`), which differs from `s_buttons` after
+            // a silent release, so the two mirrors are restored separately.
             s_buttons = before;
-            s_buttons_sent = before;
+            s_buttons_sent = before_sent;
         }
         return true;
     }
@@ -1244,6 +1259,7 @@ void kmcmd_set_link(bool up)
     s_pend_wheel = 0;
     s_pend_pan = 0;
     s_click_mask = 0u;
+    s_click_release_mask = 0u;
     s_click_remaining = 0u;
     s_click_hold = 0u;
     s_click_release_pending = false;
@@ -1290,6 +1306,7 @@ void kmcmd_init(const kmcmd_ops_t *ops)
     s_pend_pan = 0;
     s_step_cap = KMCMD_STEP_MAX;
     s_click_mask = 0u;
+    s_click_release_mask = 0u;
     s_click_remaining = 0u;
     s_click_hold = 0u;
     s_click_release_pending = false;

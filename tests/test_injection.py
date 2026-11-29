@@ -1123,7 +1123,10 @@ def test_residual_overflow_rejects_command_without_wrapping_pending_state() -> N
     simulation.run()
 
 
-def test_zero_delta_relative_command_waits_for_native_report() -> None:
+def test_zero_delta_relative_command_acks_a_still_device() -> None:
+    # A RELATIVE that moves nothing is acked through one stationary report
+    # carrying no motion, as a redundant ABSOLUTE is. Skipping it in the scan
+    # left it to the unserved verdict, and the plane dropped it.
     entry = map_entry(
         bit_offset=0,
         bit_width=8,
@@ -1151,15 +1154,6 @@ def test_zero_delta_relative_command_waits_for_native_report() -> None:
         ctx.set(engine.relative_x, 0)
         ctx.set(engine.relative_command_sequence, 0x66)
 
-        for _ in range(4):
-            await pulse_sof(ctx, engine)
-            for _ in range(8):
-                await ctx.tick("usb")
-                assert not ctx.get(engine.output_valid)
-                assert not ctx.get(engine.relative_ready)
-        assert ctx.get(engine.last_committed_command_sequence) == 0
-
-        await push_report(ctx, engine, bytes([0]))
         emitted, acknowledgements = await drain_report(ctx, engine, 1)
         ctx.set(engine.relative_valid, 0)
         assert emitted == bytes([0])
@@ -2673,7 +2667,6 @@ async def _wait_for_silent_ack(ctx, engine, ready, *, cycles: int = 400) -> None
 
 
 def test_native_only_absolute_acks_a_still_device_with_nothing_on_the_wire() -> None:
-    # The inverse of test_zero_delta_relative_command_waits_for_native_report.
     harness = InjectionHarness()
     engine = harness.engine
     simulation = Simulator(harness)
