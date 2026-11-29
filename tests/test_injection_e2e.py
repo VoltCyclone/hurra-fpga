@@ -351,6 +351,7 @@ async def drive_absolute(
     sequence: int = 1,
     rx_sequence: int | None = None,
     map_generation: int = 1,
+    report_id: int = 0,
 ) -> None:
     """Offer one ABSOLUTE frame. ``values`` is keyed by MAP_ENTRY_CHANNEL."""
     values = values or {}
@@ -361,7 +362,7 @@ async def drive_absolute(
         hold_reports=0,
         interface_number=0,
         endpoint_number=1,
-        report_id=0,
+        report_id=report_id,
         flags=mask,
         lx=values.get(INJ_MAP_ENTRY_CHANNEL_LX, 0),
         ly=values.get(INJ_MAP_ENTRY_CHANNEL_LY, 0),
@@ -1441,9 +1442,8 @@ def test_an_absolute_for_a_boot_protocol_endpoint_is_dropped_as_stale() -> None:
 def test_an_absolute_with_a_stale_map_generation_is_dropped_not_queued() -> None:
     # command_fresh fails on the generation mismatch, so the frame drains as
     # invalid_rx instead of waiting for an ack no layout would ever give. A FRESH
-    # command for a layout the active map lacks is a different, pre-existing hazard
-    # shared by every command type: command_fresh checks only link/session/map-generation,
-    # so such a frame waits in command_ready for an ack no record will give.
+    # command for a layout the active map lacks is the engine's to detect: see
+    # test_a_fresh_command_for_a_layout_the_map_lacks_is_dropped_not_left_staged.
     async def bench(ctx, harness) -> None:
         plane = harness.plane
         await initialize(ctx, plane)
@@ -1506,5 +1506,87 @@ def test_native_only_absolute_commands_ack_without_a_report_and_never_block_the_
         assert await drain_output(ctx, plane, 4) == bytes([0x00, 10, 60, 0x00])
         assert ctx.get(plane.accepted_report_count) == 1
         assert ctx.get(plane.mutated_report_count) == 0
+
+    run_simulation(bench)
+
+
+def test_a_fresh_command_for_a_layout_the_map_lacks_is_dropped_not_left_staged() -> None:
+    # command_fresh checks link, session and map generation, not layout
+    # membership, so this frame used to wait for an ack no record could give and
+    # block every later command and map upload behind the one-deep queue.
+    async def bench(ctx, harness) -> None:
+        plane = harness.plane
+        engine = plane.engine
+        await initialize(ctx, plane)
+        entries = pad_entries(descriptor_generation=ctx.get(harness.store.descriptor_generation))
+        await commit_entries(ctx, harness, entries, begin_flags=INJ_MAP_FLAG_NATIVE_ONLY)
+        before = ctx.get(plane.invalid_rx_count)
+
+        await drive_absolute(ctx, plane, mask=INJ_ABSOLUTE_FLAG_LX, sequence=0x31, report_id=2)
+        for _ in range(7_500):
+            if not ctx.get(engine.absolute_valid):
+                break
+            await ctx.tick("usb")
+        else:
+            raise AssertionError("the unservable ABSOLUTE was still staged after one slot")
+        await ctx.tick("usb")
+        assert ctx.get(plane.invalid_rx_count) == before + 1
+        assert ctx.get(plane.command_commit_count) == 0
+
+        # The queue is free again: the next command, for a real layout, commits.
+        await drive_absolute(
+            ctx,
+            plane,
+            mask=INJ_ABSOLUTE_FLAG_LX,
+            values={INJ_MAP_ENTRY_CHANNEL_LX: 200},
+            sequence=0x32,
+        )
+        for _ in range(7_500):
+            if not ctx.get(engine.absolute_valid):
+                break
+            await ctx.tick("usb")
+        else:
+            raise AssertionError("the following ABSOLUTE was not acked within one slot")
+        assert ctx.get(plane.command_commit_count) == 1
+        assert ctx.get(plane.invalid_rx_count) == before + 1
+        assert ctx.get(engine.held_mask) == INJ_ABSOLUTE_FLAG_LX
+
+    run_simulation(bench)
+
+
+def test_a_burst_of_pad_commands_inside_one_frame_all_commit_without_a_sof() -> None:
+    # SPI delivers a frame every 125 us (7,500 cycles); a still device used to
+    # retire a command only on the 1 ms SOF tick, so the third frame of a burst
+    # met a full queue and was dropped by the link. No sof_tick is pulsed here.
+    async def bench(ctx, harness) -> None:
+        plane = harness.plane
+        engine = plane.engine
+        await initialize(ctx, plane)
+        entries = pad_entries(descriptor_generation=ctx.get(harness.store.descriptor_generation))
+        await commit_entries(ctx, harness, entries, begin_flags=INJ_MAP_FLAG_NATIVE_ONLY)
+
+        burst = (
+            (0x41, INJ_ABSOLUTE_FLAG_LX, 200),
+            (0x42, INJ_ABSOLUTE_FLAG_LX, 10),
+            (0x43, 0, 0),  # release
+        )
+        for sequence, mask, lx in burst:
+            await drive_absolute(
+                ctx, plane, mask=mask, values={INJ_MAP_ENTRY_CHANNEL_LX: lx}, sequence=sequence
+            )
+            for _ in range(7_500):
+                assert not ctx.get(plane.output_valid)
+                if not ctx.get(engine.absolute_valid):
+                    break
+                await ctx.tick("usb")
+            else:
+                raise AssertionError(f"ABSOLUTE 0x{sequence:02x} was not acked within one slot")
+
+        assert ctx.get(plane.command_commit_count) == 3
+        assert ctx.get(plane.invalid_rx_count) == 0
+        assert ctx.get(engine.held_mask) == 0
+
+        await push_report(ctx, plane, bytes([0x00, 50, 60, 0x00]))
+        assert await drain_output(ctx, plane, 4) == bytes([0x00, 50, 60, 0x00])
 
     run_simulation(bench)

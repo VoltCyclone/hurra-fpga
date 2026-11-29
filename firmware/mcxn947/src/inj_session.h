@@ -186,6 +186,20 @@ typedef struct {
     // 0 = disarmed. Written by the foreground (masked), counted down in the
     // ISR; a pending request at expiry delays the release by one slot.
     uint32_t abs_release_slots;
+    // The timer ran out while a request held the slot: the release goes out in
+    // the first free one. Cleared with the timer.
+    bool abs_release_due;
+
+    // Slots to wait before uploading a map again, after the FPGA has rejected
+    // INJ_SESSION_REJECT_LIMIT in a row. A map the bitstream does not
+    // understand is rejected every time, and re-uploading on every report is a
+    // tight loop that looks like "press something on the pad".
+    uint32_t upload_backoff_slots;
+    uint8_t consecutive_rejections;
+    // The last MAP_STATUS rejection, for the console: INJ_MAP_STATUS_ERROR_*
+    // and the entry it named. Valid when map_rejections != 0.
+    uint8_t last_map_error;
+    uint8_t last_map_error_entry;
 
     // Diagnostics (monotonic; cleared only by init).
     uint32_t requests_sent;
@@ -209,6 +223,12 @@ typedef struct {
     // ABSOLUTE frames emitted by the hold timer (not counted in requests_sent).
     uint32_t absolute_releases;
 } inj_session_t;
+
+#define INJ_SESSION_REJECT_LIMIT 3u
+#define INJ_SESSION_REJECT_BACKOFF_SLOTS 8000u  // 1 s of 125 us slots
+
+// True while pad.hold's timer is armed or its release has yet to be emitted.
+bool inj_session_absolute_release_pending(const inj_session_t *s);
 
 // Reset to WAIT_LINK and load the default pattern/pacing.
 void inj_session_init(inj_session_t *s);

@@ -1669,6 +1669,14 @@ bool link_inject_request_absolute_hold(uint32_t ms)
     return armed;
 }
 
+bool link_inject_absolute_hold_active(void)
+{
+    const uint32_t was_enabled = link_retire_irq_mask();
+    const bool pending = inj_session_absolute_release_pending(&s_inj);
+    link_retire_irq_restore(was_enabled);
+    return pending;
+}
+
 uint8_t link_inject_device_class(void)
 {
     // One aligned read of ISR-owned state, like link_inject_ready(): a stale

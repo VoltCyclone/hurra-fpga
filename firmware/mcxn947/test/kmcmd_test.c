@@ -49,6 +49,7 @@ static int16_t g_abs_values[SINK_MAX][KMCMD_PAD_CHANNELS];
 static uint32_t g_abs_count;
 static uint32_t g_abs_hold_ms;
 static uint32_t g_abs_hold_count;
+static bool g_abs_hold_active;
 
 static bool g_ready;
 static kmcmd_device_class_t g_device_class;
@@ -111,6 +112,7 @@ static bool sink_absolute(void *ctx, uint8_t mask, const int16_t normalized[KMCM
         memcpy(g_abs_values[g_abs_count], normalized, sizeof(g_abs_values[0]));
         g_abs_count++;
     }
+    g_abs_hold_active = false;  // a new ABSOLUTE cancels the hold timer
     return true;
 }
 
@@ -123,7 +125,16 @@ static bool sink_absolute_hold(void *ctx, uint32_t ms)
     g_refuse_after--;
     g_abs_hold_ms = ms;
     g_abs_hold_count++;
+    g_abs_hold_active = true;
     return true;
+}
+
+// The session's answer: armed until the timer runs out (a test clears the flag
+// to say it has) or a new ABSOLUTE cancels it.
+static bool sink_absolute_hold_active(void *ctx)
+{
+    (void)ctx;
+    return g_abs_hold_active;
 }
 
 static kmcmd_device_class_t sink_device_class(void *ctx)
@@ -148,6 +159,7 @@ static void setup(void)
     g_abs_count = 0u;
     g_abs_hold_ms = 0u;
     g_abs_hold_count = 0u;
+    g_abs_hold_active = false;
     g_ready = true;
     g_device_class = KMCMD_DEVICE_MOUSE;
     g_refuse_after = 0xFFFFFFFFu;
@@ -159,6 +171,7 @@ static void setup(void)
         .physical_mask = sink_physical_mask,
         .absolute = sink_absolute,
         .absolute_hold = sink_absolute_hold,
+        .absolute_hold_active = sink_absolute_hold_active,
         .ready = sink_ready,
         .device_class = sink_device_class,
         .ctx = NULL,
@@ -718,6 +731,54 @@ static void test_click_delay_becomes_hold_reports(void)
     assert(g_mask_hold[0] == 400u);  // 50 ms * 8 reports/ms
 }
 
+// The engine restores the pre-click mask when a timed click's hold expires. If
+// the clicked button was already down it is down again afterwards, and the
+// mirror has to agree or the release that follows is acked without a frame.
+static void test_timed_click_on_a_held_button_leaves_it_releasable(void)
+{
+    setup();
+    kmcmd_set_reports_per_ms(8u);
+    assert(line("km.left(1)") == KMCMD_HANDLED);
+    assert(g_mask_count == 1u);
+    assert(line("km.click(1,1,50)") == KMCMD_HANDLED);
+    drain();
+    assert(g_mask_count == 2u);
+    assert(g_mask_writes[1] == KMCMD_BUTTON_LEFT && g_mask_hold[1] == 400u);
+
+    assert(line("km.left(0)") == KMCMD_HANDLED);
+    assert(g_mask_count == 3u);
+    assert(g_mask_writes[2] == 0u);
+
+    // A click on a button that was up still ends up, with nothing to send.
+    setup();
+    kmcmd_set_reports_per_ms(8u);
+    assert(line("km.click(1,1,50)") == KMCMD_HANDLED);
+    drain();
+    assert(g_mask_count == 1u);
+    assert(line("km.left(0)") == KMCMD_HANDLED);
+    assert(g_mask_count == 1u);
+}
+
+// Budgets are int32. Two maximal moves, or a maximal move with a segment
+// count, used to overflow (signed, so undefined; in practice a wrap that
+// drained the cursor the other way).
+static void test_huge_move_budgets_saturate(void)
+{
+    setup();
+    assert(line("km.move(2147483647,0,2)") == KMCMD_HANDLED);
+    assert(line("km.move(2147483647,-2147483647)") == KMCMD_HANDLED);
+    assert(line("km.move(0,-2147483647)") == KMCMD_HANDLED);
+    assert(line("km.wheel(2147483647)") == KMCMD_HANDLED);
+    assert(line("km.wheel(2147483647)") == KMCMD_HANDLED);
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        (void)kmcmd_step();
+    }
+    assert(g_step_count != 0u);
+    for (uint32_t i = 0u; i < g_step_count; ++i) {
+        assert(g_steps[i].dx >= 0 && g_steps[i].dy <= 0 && g_steps[i].wheel >= 0);
+    }
+}
+
 // hold_reports is u16 on the wire. A host asking for a minute of hold must be
 // clamped, not wrapped -- a wrap would turn a long hold into a short one.
 static void test_click_hold_is_clamped_not_wrapped(void)
@@ -1044,11 +1105,48 @@ static void test_pad_unchanged_setter_is_acked_without_a_frame(void)
     assert(line("pad.lx(6)") == KMCMD_HANDLED);  // a new value is a change
     assert(g_abs_count == 2u);
 
-    // pad.release() with nothing held is likewise acked silently.
+    // pad.release() is the exception: it always reaches the sink, because the
+    // mirror records what was queued, not what the FPGA confirmed, and a
+    // release is what a host repeats to get out of a stuck state.
     pad_setup();
     assert(line("pad.release()") == KMCMD_HANDLED);
-    assert(g_abs_count == 0u);
+    assert(g_abs_count == 1u);
+    assert(g_abs_masks[0] == 0u);
     assert(strstr(g_reply, "(!") == NULL);
+}
+
+// During pad.hold the sink is still holding every channel, so a setter for a
+// different one must re-send them all (it cancels the timer). Zeroing the
+// mirror when the timer was armed made that setter send its own channel alone:
+// the others dropped at once and the new one was then held for good.
+static void test_pad_setter_during_hold_keeps_the_other_channels(void)
+{
+    pad_setup();
+    line("pad.lx(100)");
+    assert(line("pad.hold(500)") == KMCMD_HANDLED);
+    kmcmd_set_mode(KMCMD_MODE_MAKCU);
+    assert(line("pad.lx()") == KMCMD_HANDLED);
+    assert(replied("100"));  // still held, and the getter says so
+
+    assert(line("pad.ly(50)") == KMCMD_HANDLED);
+    assert(g_abs_count == 2u);
+    assert(g_abs_masks[1] == ((1u << KMCMD_PAD_LX) | (1u << KMCMD_PAD_LY)));
+    assert(g_abs_values[1][KMCMD_PAD_LX] == 100);
+    assert(g_abs_values[1][KMCMD_PAD_LY] == 50);
+
+    // Timer expired with nothing sent meanwhile: the sink released everything,
+    // so the next setter holds its own channel only and is not short-circuited.
+    pad_setup();
+    line("pad.lx(100)");
+    line("pad.hold(500)");
+    g_abs_hold_active = false;
+    assert(line("pad.lx()") == KMCMD_HANDLED);
+    assert(!replied("100"));
+    assert(line("pad.ly(50)") == KMCMD_HANDLED);
+    assert(g_abs_count == 2u);
+    assert(g_abs_masks[1] == (1u << KMCMD_PAD_LY));
+    assert(line("pad.lx(100)") == KMCMD_HANDLED);  // not "unchanged": it was released
+    assert(g_abs_count == 3u);
 }
 
 static void test_pad_release_sends_mask_zero_and_keeps_the_values(void)
@@ -1324,6 +1422,9 @@ int main(void)
     test_pad_refused_setter_rolls_back();
     test_pad_btn_reuses_the_button_mask();
     test_pad_hold_arms_the_sink_timer_and_clears_the_mirror();
+    test_pad_setter_during_hold_keeps_the_other_channels();
+    test_timed_click_on_a_held_button_leaves_it_releasable();
+    test_huge_move_budgets_saturate();
     test_pad_getters_answer_the_held_state();
     test_pad_and_mouse_refusal_matrix();
     test_pad_namespace_framing_and_mode_gate();

@@ -209,6 +209,8 @@ bool link_inject_request_absolute(uint8_t mask, const int16_t normalized[LINK_PA
 // pad.hold: after `ms` the session emits an ABSOLUTE with mask 0 by itself.
 // 125 us slots, so ms x 8; 0 disarms.
 bool link_inject_request_absolute_hold(uint32_t ms);
+// True while that timer is armed or its release has not yet been sent.
+bool link_inject_absolute_hold_active(void);
 
 // What is attached, as inj_session_device_class() reports it (an
 // inj_device_class_t value): UNKNOWN until a verdict or while mcu_ready is

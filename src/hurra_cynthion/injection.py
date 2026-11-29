@@ -187,6 +187,11 @@ class ReportInjectionEngine(Elaboratable):
         self.last_committed_command_sequence = Signal(16)
         self.command_committed = Signal()
         self.command_overflow = Signal(32)
+        #: One cycle when a full stationary scan, with every layout seeded,
+        #: found no layout for the command that was offered throughout it. No
+        #: transaction can ever ack such a command, so the plane drops it
+        #: rather than let it hold the one-deep RX queue for good.
+        self.command_unserved = Signal()
 
         # Simulation-visible scan instrumentation; these are combinational
         # aliases of the stationary scan FSM state and current slot.
@@ -282,6 +287,7 @@ class ReportInjectionEngine(Elaboratable):
         stationary_predicate_mask_q = Signal()
         stationary_predicate_click_q = Signal()
         stationary_predicate_absolute_q = Signal()
+        stationary_predicate_clear_q = Signal()
         stationary_predicate_last_q = Signal()
         stationary_predicate_index_q = Signal(range(layout_count))
         stationary_predicate_interface_q = Signal(8)
@@ -423,6 +429,10 @@ class ReportInjectionEngine(Elaboratable):
         scan_button_pending = scan_record_matches & scan_incoming_button
         scan_mask_pending = scan_record_matches & scan_incoming_mask
         scan_absolute_pending = scan_record_matches & scan_incoming_absolute
+        # CLEAR names no layout and commits with any mapped transaction, so the
+        # first live record carries it. Without this a CLEAR to a still device
+        # waited for the next native report with the RX queue blocked behind it.
+        scan_clear_pending = scan_record_matches & self.clear_valid
         scan_click_pending = scan_click_active & ~scan_release_delta[-1]
 
         relative_targets_report = (
@@ -512,7 +522,29 @@ class ReportInjectionEngine(Elaboratable):
         # pass through CAPTURE so native reports are held for one fill at most.
         seed_pending = Signal()
         seed_index = Signal(5)
+        # An activation is only noted here and taken up in CAPTURE. Resetting
+        # the cursor on the activation edge itself let a seed already in
+        # SEED_CHECK or SEED_FILL write the old bank's layout into the new
+        # map's slot, or step the fresh cursor past layout 0.
+        seed_restart = Signal()
         m.d.comb += store.directory_index.eq(seed_index[:4])
+
+        any_command_valid = (
+            self.relative_valid
+            | self.button_valid
+            | self.mask_valid
+            | self.absolute_valid
+            | self.clear_valid
+        )
+        # The offered command has had a scan started for it. A command that
+        # has not is scanned for at once: waiting for the next SOF held it in
+        # the plane's one-deep RX queue for up to a frame, and the SPI link
+        # drops whatever arrives behind a full queue.
+        command_scanned = Signal()
+        # Set on entry to a scan and cleared if the offer drops during it, so
+        # at the end it means "one command was on offer for the whole pass".
+        scan_command_held = Signal()
+        m.d.usb += self.command_unserved.eq(0)
 
         captured_state_matches = transaction_relative
         captured_motion_live = transaction_button
@@ -901,6 +933,12 @@ class ReportInjectionEngine(Elaboratable):
         m.d.usb += self.command_committed.eq(0)
         m.d.usb += self.absolute_commit_pulse.eq(0)
 
+        # Ahead of the FSM, whose own assignments to these take precedence.
+        with m.If(~any_command_valid | self.command_unserved):
+            m.d.usb += command_scanned.eq(0)
+        with m.Elif(~command_scanned):
+            m.d.usb += deferred_sof.eq(1)
+
         with m.FSM(domain="usb"):
             with m.State("CAPTURE"):
                 m.d.comb += self.report_ready.eq(self.report_valid & self.report_first)
@@ -940,6 +978,8 @@ class ReportInjectionEngine(Elaboratable):
                     m.d.comb += state_memory_read_address.eq(0)
                     m.d.usb += [
                         deferred_sof.eq(0),
+                        scan_command_held.eq(any_command_valid),
+                        command_scanned.eq(any_command_valid),
                         stationary_scan_index.eq(0),
                         stationary_predicate_valid_q.eq(0),
                         stationary_decision_valid.eq(0),
@@ -949,9 +989,17 @@ class ReportInjectionEngine(Elaboratable):
                         snapshot_entry_count.eq(store.active_entry_count),
                     ]
                     m.next = "STATIONARY_SCAN"
+                with m.Elif(seed_restart):
+                    m.d.usb += [
+                        seed_restart.eq(0),
+                        seed_pending.eq(1),
+                        seed_index.eq(0),
+                    ]
                 with m.Elif(seed_pending):
                     with m.If(~store.active_valid | (seed_index >= store.active_layout_count)):
-                        m.d.usb += seed_pending.eq(0)
+                        # One more scan with the walk finished, so a command
+                        # no layout carries gets its verdict now.
+                        m.d.usb += [seed_pending.eq(0), deferred_sof.eq(1)]
                     with m.Else():
                         m.d.comb += state_memory_read_address.eq(seed_index[:4])
                         m.next = "SEED_CHECK"
@@ -967,7 +1015,11 @@ class ReportInjectionEngine(Elaboratable):
                     & (state_record.map_generation == store.active_generation)
                 )
                 m.d.usb += deferred_sof.eq(1)
-                with m.If(seed_record_current):
+                with m.If(seed_restart | store.activated):
+                    # The bank flipped under this read: the directory entry and
+                    # the generations no longer belong to one map. Start over.
+                    m.next = "CAPTURE"
+                with m.Elif(seed_record_current):
                     m.d.usb += seed_index.eq(seed_index + 1)
                     m.next = "CAPTURE"
                 with m.Else():
@@ -1047,6 +1099,7 @@ class ReportInjectionEngine(Elaboratable):
                     stationary_predicate_mask_q.eq(scan_mask_pending),
                     stationary_predicate_click_q.eq(scan_click_pending),
                     stationary_predicate_absolute_q.eq(scan_absolute_pending),
+                    stationary_predicate_clear_q.eq(scan_clear_pending),
                     stationary_predicate_last_q.eq(scan_last),
                     stationary_predicate_index_q.eq(stationary_scan_index),
                     stationary_predicate_interface_q.eq(state_record.interface_number),
@@ -1068,6 +1121,7 @@ class ReportInjectionEngine(Elaboratable):
                             | stationary_predicate_mask_q
                             | stationary_predicate_click_q
                             | stationary_predicate_absolute_q
+                            | stationary_predicate_clear_q
                         )
                         # A report-layout template must not be synthesised
                         # onto an endpoint sending boot-layout reports.
@@ -1100,8 +1154,19 @@ class ReportInjectionEngine(Elaboratable):
                     ]
                     m.next = "STATIONARY_PREFETCH"
                 with m.Elif(stationary_decision_valid & stationary_decision_last):
+                    # Every seeded layout was offered this command and none
+                    # took it. While a seed is outstanding its layout may still
+                    # be the one, so the verdict waits for the walk to finish.
+                    m.d.usb += self.command_unserved.eq(
+                        scan_command_held
+                        & any_command_valid
+                        & ~seed_pending
+                        & ~seed_restart
+                        & ~store.activated
+                    )
                     m.next = "CAPTURE"
                 with m.Else():
+                    m.d.usb += scan_command_held.eq(scan_command_held & any_command_valid)
                     m.next = "STATIONARY_SCAN"
 
             with m.State("STATIONARY_PREFETCH"):
@@ -1668,6 +1733,9 @@ class ReportInjectionEngine(Elaboratable):
                     m.next = "ABORT_MUTATION"
                 with m.Elif(output_accept):
                     with m.If(self.output_last):
+                        # Whatever is on offer after this is a new command (or
+                        # this one, unacked), and is owed a scan of its own.
+                        m.d.usb += command_scanned.eq(0)
                         with m.If(commit_allowed & selected_state_available):
                             m.d.usb += [
                                 state_valid.eq(state_valid | selected_state_mask),
@@ -1795,12 +1863,10 @@ class ReportInjectionEngine(Elaboratable):
         with m.If(overflow_committed & (self.command_overflow != (1 << 32) - 1)):
             m.d.usb += self.command_overflow.eq(self.command_overflow + 1)
 
-        # After the FSM: a map activated mid-walk restarts it from slot 0.
+        # After the FSM, so it wins over CAPTURE clearing the flag on the same
+        # edge: a map activated mid-walk restarts it from slot 0.
         with m.If(store.activated):
-            m.d.usb += [
-                seed_pending.eq(1),
-                seed_index.eq(0),
-            ]
+            m.d.usb += seed_restart.eq(1)
 
         with m.If(store.invalidate):
             m.d.usb += [
@@ -1810,6 +1876,7 @@ class ReportInjectionEngine(Elaboratable):
                 state_masks_live.eq(0),
                 state_absolute_live.eq(0),
                 seed_pending.eq(0),
+                seed_restart.eq(0),
             ]
 
         return m

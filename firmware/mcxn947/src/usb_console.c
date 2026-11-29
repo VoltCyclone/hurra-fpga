@@ -406,6 +406,12 @@ static bool km_absolute_hold(void *ctx, uint32_t ms)
     return link_inject_request_absolute_hold(ms);
 }
 
+static bool km_absolute_hold_active(void *ctx)
+{
+    (void)ctx;
+    return link_inject_absolute_hold_active();
+}
+
 // kmcmd's numbering is a copy of the session's and the wire's, kept without an
 // include so kmcmd.c stays free of injection_wire.h. This is the one file that
 // sees all three, so this is where they are held to each other.
@@ -435,6 +441,7 @@ static const kmcmd_ops_t s_kmcmd_ops = {
     .physical_mask = km_physical_mask,
     .absolute = km_absolute,
     .absolute_hold = km_absolute_hold,
+    .absolute_hold_active = km_absolute_hold_active,
     .ready = km_ready,
     .device_class = km_device_class,
     .ctx = NULL,

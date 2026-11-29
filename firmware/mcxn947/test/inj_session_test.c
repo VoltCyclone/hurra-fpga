@@ -1209,6 +1209,91 @@ static void test_explicit_absolute_supersedes_pending_release_timer(void)
     assert(s.absolute_releases == 0u);
 }
 
+// The timer counts retired slots, not free ones. Counted only when no request
+// took the slot, a steady stream of requests postponed the release for as long
+// as it lasted.
+static void test_release_timer_counts_slots_that_requests_take(void)
+{
+    inj_session_t s;
+    reach_injecting_pad(&s);
+    assert(inj_session_request_absolute_release_in(&s, 3u));
+    assert(inj_session_absolute_release_pending(&s));
+
+    uint8_t type = 0u;
+    uint8_t p[INJ_FRAME_PAYLOAD_SIZE];
+    // Four slots, each taken by a button request: the timer runs out on the
+    // third and the release waits, still pending, for a free slot.
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        assert(inj_session_request_buttons(&s, (uint64_t)(i & 1u), 0u));
+        (void)next_frame(&s, &type, p);
+        assert(type == INJ_TYPE_BUTTON_STATE);
+    }
+    assert(s.abs_release_slots == 0u);
+    assert(inj_session_absolute_release_pending(&s));
+    assert(s.absolute_releases == 0u);
+
+    (void)next_frame(&s, &type, p);  // the first free slot
+    inj_absolute_payload_t abs;
+    memcpy(&abs, p, sizeof(abs));
+    assert(type == INJ_TYPE_ABSOLUTE && abs.flags == 0u);
+    assert(s.absolute_releases == 1u);
+    assert(!inj_session_absolute_release_pending(&s));
+    tick(&s, 4u);
+    assert(s.absolute_releases == 1u);
+
+    // A due release that a new ABSOLUTE overtakes is cancelled, not sent late.
+    assert(inj_session_request_absolute_release_in(&s, 1u));
+    assert(inj_session_request_buttons(&s, 1u, 0u));
+    (void)next_frame(&s, &type, p);
+    assert(inj_session_absolute_release_pending(&s));
+    const int16_t values[INJ_SESSION_PAD_CHANNELS] = {9, 0, 0, 0, 0, 0, 0};
+    assert(inj_session_request_absolute(&s, INJ_ABSOLUTE_FLAG_LX, values));
+    assert(!inj_session_absolute_release_pending(&s));
+    (void)next_frame(&s, &type, p);
+    tick(&s, 4u);
+    assert(s.absolute_releases == 1u);
+}
+
+// A map the bitstream cannot accept is rejected every time. After
+// INJ_SESSION_REJECT_LIMIT in a row the session stops re-uploading on every
+// report and waits out a backoff, keeping the error for the console.
+static void test_repeated_rejection_backs_off_and_records_the_error(void)
+{
+    inj_session_t s;
+    inj_session_init(&s);
+    inj_session_set_link(&s, true);
+    offer_boot_mouse(&s);
+    inj_report_fragment_payload_t frag = boot_fragment();
+
+    for (uint16_t generation = 1u; generation <= INJ_SESSION_REJECT_LIMIT; ++generation) {
+        inj_session_observe_report(&s, &frag);
+        assert(inj_session_phase(&s) == INJ_PHASE_SEND_BEGIN);
+        run_upload_from(&s, (uint8_t)(1u + (generation - 1u) * 5u));  // five frames per upload
+        inj_map_status_payload_t bad = commit_status(generation, INJ_MAP_STATUS_STATUS_REJECTED);
+        bad.error = INJ_MAP_STATUS_ERROR_UNSUPPORTED_FIELD;
+        bad.entry_index = 2u;
+        inj_session_observe_map_status(&s, &bad);
+        assert(inj_session_phase(&s) == INJ_PHASE_WAIT_REPORT);
+    }
+    assert(s.map_rejections == INJ_SESSION_REJECT_LIMIT);
+    assert(s.last_map_error == INJ_MAP_STATUS_ERROR_UNSUPPORTED_FIELD);
+    assert(s.last_map_error_entry == 2u);
+
+    // Backing off: reports no longer start an upload...
+    inj_session_observe_report(&s, &frag);
+    assert(inj_session_phase(&s) == INJ_PHASE_WAIT_REPORT);
+    uint8_t slot[INJ_FRAME_SIZE];
+    for (uint32_t i = 0u; i < INJ_SESSION_REJECT_BACKOFF_SLOTS - 1u; ++i) {
+        (void)inj_session_fill_tx(&s, slot);
+    }
+    inj_session_observe_report(&s, &frag);
+    assert(inj_session_phase(&s) == INJ_PHASE_WAIT_REPORT);
+    // ...until the backoff has run out.
+    (void)inj_session_fill_tx(&s, slot);
+    inj_session_observe_report(&s, &frag);
+    assert(inj_session_phase(&s) == INJ_PHASE_SEND_BEGIN);
+}
+
 // inj_session_device_class in every phase: UNKNOWN with the link down or no
 // verdict, NONE on the NO_MOUSE verdict, MOUSE / PAD once a layout is adopted.
 static void test_device_class_follows_the_verdict(void)
@@ -1241,6 +1326,8 @@ int main(void)
 {
     test_full_lifecycle();
     test_rejection_retries_with_new_generation();
+    test_repeated_rejection_backs_off_and_records_the_error();
+    test_release_timer_counts_slots_that_requests_take();
     test_link_drop_resumes_with_the_cached_layout();
     test_requested_relative_preempts_the_paced_drift();
     test_requested_wheel_sets_only_the_wheel_flag();

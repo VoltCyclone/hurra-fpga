@@ -84,11 +84,14 @@ static void forget_device(inj_session_t *s, uint16_t generation)
     s->have_layout = false;
     s->device_class = (uint8_t)INJ_DEVICE_CLASS_UNKNOWN;
     s->abs_release_slots = 0u;
+    s->abs_release_due = false;
     s->complete_mask = 0u;
     s->judged_mask = 0u;
     s->settle_slots = 0u;
     s->commit_wait_slots = 0u;
     s->no_mouse_verdict = false;
+    s->upload_backoff_slots = 0u;
+    s->consecutive_rejections = 0u;
     s->entry_count = 0u;
     s->active_map_generation = 0u;
     s->req_pending = INJ_SESSION_REQ_NONE;
@@ -145,6 +148,8 @@ void inj_session_set_link(inj_session_t *s, bool up)
         // timer goes with it: the FPGA's held state is gone.
         s->req_pending = INJ_SESSION_REQ_NONE;
         s->abs_release_slots = 0u;
+        s->abs_release_due = false;
+    s->abs_release_due = false;
         return;
     }
     if (s->phase == INJ_PHASE_WAIT_LINK) {
@@ -233,6 +238,9 @@ void inj_session_observe_report(inj_session_t *s, const inj_report_fragment_payl
         }
         s->length_overrides++;
     }
+    if (s->upload_backoff_slots != 0u) {
+        return;  // rejected repeatedly; see INJ_SESSION_REJECT_LIMIT
+    }
     begin_upload(s, frag->endpoint_number, (uint8_t)length);
 }
 
@@ -248,10 +256,19 @@ void inj_session_observe_map_status(inj_session_t *s, const inj_map_status_paylo
         s->active_map_generation = status->active_map_generation;
         s->pace_counter = 0u;
         s->maps_committed++;
+        s->consecutive_rejections = 0u;
         s->phase = INJ_PHASE_INJECTING;
     } else if (status->status == INJ_MAP_STATUS_STATUS_REJECTED ||
                status->status == INJ_MAP_STATUS_STATUS_ABORTED) {
         s->map_rejections++;
+        s->last_map_error = status->error;
+        s->last_map_error_entry = status->entry_index;
+        if (s->consecutive_rejections < UINT8_MAX) {
+            s->consecutive_rejections++;
+        }
+        if (s->consecutive_rejections >= INJ_SESSION_REJECT_LIMIT) {
+            s->upload_backoff_slots = INJ_SESSION_REJECT_BACKOFF_SLOTS;
+        }
         s->phase = INJ_PHASE_WAIT_REPORT;  // retry on the next report, new generation
     }
     // CANDIDATE_ACCEPTED is an intermediate begin/entry ack: keep waiting.
@@ -321,9 +338,11 @@ static uint8_t layout_relative_flags(const inj_session_t *s)
 // different numbers (HID_MOUSE_BUTTONS = 4, HID_PAD_KIND_BUTTONS = 7).
 static bool layout_has_buttons(const inj_session_t *s)
 {
-    const uint8_t buttons = (uint8_t)((s->device_class == INJ_DEVICE_CLASS_PAD)
-                                          ? HID_PAD_KIND_BUTTONS
-                                          : HID_MOUSE_BUTTONS);
+    // Cast per arm: the two kinds are different enums, and a conditional
+    // between them is an error under -Wenum-compare-conditional.
+    const uint8_t buttons = (s->device_class == INJ_DEVICE_CLASS_PAD)
+                                ? (uint8_t)HID_PAD_KIND_BUTTONS
+                                : (uint8_t)HID_MOUSE_BUTTONS;
     for (uint8_t i = 0u; i < s->layout.field_count; ++i) {
         if (s->layout.fields[i].kind == buttons) {
             return true;
@@ -492,6 +511,7 @@ bool inj_session_request_absolute(inj_session_t *s, uint8_t mask,
         return false;
     }
     s->abs_release_slots = 0u;
+    s->abs_release_due = false;
     // layout.axes is the bitmask of channels the map carries (a pad kind IS
     // its channel). A held channel with no entry would be harmless to the
     // FPGA and a lie to the caller, so it is dropped and counted here.
@@ -513,7 +533,13 @@ bool inj_session_request_absolute_release_in(inj_session_t *s, uint32_t slots)
         return false;
     }
     s->abs_release_slots = slots;
+    s->abs_release_due = false;  // release_in(0) disarms
     return true;
+}
+
+bool inj_session_absolute_release_pending(const inj_session_t *s)
+{
+    return s->abs_release_slots != 0u || s->abs_release_due;
 }
 
 bool inj_session_pending_request(const inj_session_t *s)
@@ -530,6 +556,9 @@ void inj_session_set_drift(inj_session_t *s, int16_t x, int16_t y)
 
 bool inj_session_fill_tx(inj_session_t *s, uint8_t slot[INJ_FRAME_SIZE])
 {
+    if (s->upload_backoff_slots != 0u) {
+        s->upload_backoff_slots--;
+    }
     switch (s->phase) {
     case INJ_PHASE_WAIT_DESCRIPTOR:
         settle_step(s);
@@ -572,6 +601,15 @@ bool inj_session_fill_tx(inj_session_t *s, uint8_t slot[INJ_FRAME_SIZE])
         }
         return false;
     case INJ_PHASE_INJECTING: {
+        // pad.hold's timer counts every retired slot, whether or not a request
+        // takes it. Counted only in free slots, a steady stream of requests
+        // postponed the release for as long as it lasted.
+        if (s->abs_release_slots != 0u) {
+            s->abs_release_slots--;
+            if (s->abs_release_slots == 0u) {
+                s->abs_release_due = true;
+            }
+        }
         // A queued one-shot goes out ahead of the drift and without waiting out
         // the pace period: it is a step of a bounded budget whose caller is
         // draining it, not a rate.
@@ -650,16 +688,14 @@ bool inj_session_fill_tx(inj_session_t *s, uint8_t slot[INJ_FRAME_SIZE])
             return true;
         }
 
-        // pad.hold's release: counted per retired slot, emitted when it reaches
-        // 0 with the request slot free (a request above took this slot).
-        if (s->abs_release_slots != 0u) {
-            s->abs_release_slots--;
-            if (s->abs_release_slots == 0u) {
-                static const int16_t released[INJ_SESSION_PAD_CHANNELS] = {0};
-                emit_absolute(s, slot, 0u, released);
-                s->absolute_releases++;
-                return true;
-            }
+        // pad.hold's release, in the first slot no request took after the
+        // timer ran out.
+        if (s->abs_release_due) {
+            static const int16_t released[INJ_SESSION_PAD_CHANNELS] = {0};
+            s->abs_release_due = false;
+            emit_absolute(s, slot, 0u, released);
+            s->absolute_releases++;
+            return true;
         }
 
         // The demo drift is a RELATIVE(X|Y): a pad map has no relative entries

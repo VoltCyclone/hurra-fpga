@@ -179,6 +179,11 @@ typedef struct {
     // Arm the sink's release timer: after `ms` it sends mask 0 by itself.
     bool (*absolute_hold)(void *ctx, uint32_t ms);
 
+    // True while that timer is armed or its release is still waiting to go
+    // out. kmcmd keeps its held mirror for as long as this is true and clears
+    // it once it is false. NULL: the mirror is cleared when the timer is armed.
+    bool (*absolute_hold_active)(void *ctx);
+
     // True once the FPGA would honour a command: link up, session active, field
     // map committed and the active generation matching. A NULL `ready` is NOT
     // treated as ready -- it means nothing is wired yet.

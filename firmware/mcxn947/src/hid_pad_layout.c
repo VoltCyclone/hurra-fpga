@@ -163,6 +163,11 @@ static void collect_axes(workspace_t *w, const hid_field_t *f)
     if (f->bit_size > MAX_ABSOLUTE_BITS) {
         return;  // the FPGA holds 16 bits; a wider field cannot be set
     }
+    if (f->logical_minimum >= f->logical_maximum) {
+        // An empty or inverted range: the map store rejects it, and scaling
+        // against it would pin every value to the minimum.
+        return;
+    }
     const uint32_t elements = f->count < MAX_AXIS_RUN ? f->count : MAX_AXIS_RUN;
     for (uint32_t i = 0u; i < elements; ++i) {
         const uint16_t usage = f->usage_is_range ? (uint16_t)(f->usage + i) : f->usage;
