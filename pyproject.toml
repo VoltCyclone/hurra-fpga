@@ -10,10 +10,10 @@ requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
 dependencies = [
-    "amaranth==0.5.7",
-    "cynthion==0.2.3",
-    "luna-usb==0.2.2",
-    "usb-protocol==0.9.1",
+    "amaranth==0.5.10",
+    "cynthion==0.2.5",
+    "luna-usb==0.2.3",
+    "usb-protocol==0.9.2",
 ]
 
 [project.optional-dependencies]
@@ -31,7 +31,7 @@ addopts = "-ra"
 testpaths = ["tests"]
 pythonpath = ["src"]
 filterwarnings = [
-    # LUNA 0.2.2 is pinned and still imports Amaranth APIs deprecated for 0.6.
+    # LUNA 0.2.3 is pinned and still imports Amaranth APIs deprecated for 0.6.
     "ignore:instead of .*:DeprecationWarning:luna\\..*",
     "ignore:the `amaranth.lib.coding` module .*:DeprecationWarning:luna\\..*",
 ]

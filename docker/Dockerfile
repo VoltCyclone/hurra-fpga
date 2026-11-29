@@ -71,10 +71,10 @@ ENV OMP_NUM_THREADS=1 \
 # Dependencies only, pinned to match pyproject.toml. Source is mounted at run
 # time so the image stays cached across commits.
 RUN pip install --no-cache-dir \
-      amaranth==0.5.7 \
-      cynthion==0.2.3 \
-      luna-usb==0.2.2 \
-      usb-protocol==0.9.1
+      amaranth==0.5.10 \
+      cynthion==0.2.5 \
+      luna-usb==0.2.3 \
+      usb-protocol==0.9.2
 
 # Fail the IMAGE BUILD if the toolchain is wrong, rather than discovering it in
 # a ten-minute build that produces no bitstream.

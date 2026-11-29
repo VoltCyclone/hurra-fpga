@@ -2,8 +2,8 @@
 
 The Dockerfile here builds an image holding the exact toolchain this design is tested on:
 oss-cad-suite 2026-09-01 (yosys 0.68+136, nextpnr-ecp5 0.11.1-19, ecppack 1.4-82) and the
-Python packages pinned in `pyproject.toml` (amaranth 0.5.7, cynthion 0.2.3, luna-usb 0.2.2,
-usb-protocol 0.9.1). Use it to build the bitstream on a machine without the toolchain, or to
+Python packages pinned in `pyproject.toml` (amaranth 0.5.10, cynthion 0.2.5, luna-usb 0.2.3,
+usb-protocol 0.9.2). Use it to build the bitstream on a machine without the toolchain, or to
 sweep placer seeds after an RTL change.
 
 The yosys version matters more than anything else in the flow. From the same source and the
