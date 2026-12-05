@@ -974,6 +974,7 @@ def test_high_speed_polls_once_per_microframe_end_to_end() -> None:
         chirp_detect_cycles=2,
         chirp_drive_cycles=3,
         chirp_timeout_cycles=300,
+        chirp_end_timeout_cycles=500,
         chirp_tail_cycles=8,
     )
     host = BoundedMouseHost(timing=timing)
@@ -1090,6 +1091,7 @@ def test_high_speed_device_that_stops_answering_is_detached_and_reenumerated() -
         chirp_detect_cycles=2,
         chirp_drive_cycles=3,
         chirp_timeout_cycles=300,
+        chirp_end_timeout_cycles=500,
         chirp_tail_cycles=8,
     )
     host = BoundedMouseHost(timing=timing)
@@ -1148,6 +1150,112 @@ def test_high_speed_device_that_stops_answering_is_detached_and_reenumerated() -
                 f"connected={ctx.get(host.connected)} "
                 f"op_mode={ctx.get(host.utmi.op_mode)}"
             )
+
+    simulation.add_testbench(bench)
+    simulation.run()
+
+
+LOW_SPEED_DEVICE_DESCRIPTOR = DEVICE_DESCRIPTOR[:7] + bytes([8]) + DEVICE_DESCRIPTOR[8:]
+
+
+class LowSpeedUTMIMouse(RawUTMIMouse):
+    """A Low Speed mouse: 8-byte EP0, and keep-alives in place of SOF packets."""
+
+    def __init__(self) -> None:
+        self.keep_alive_count = 0
+        super().__init__()
+
+    def bus_reset(self) -> None:
+        super().bus_reset()
+        self.control_offset = 0
+        self.control_toggle = DATA1
+        self.control_chunk = b""
+
+    def descriptor_bytes(self, setup: SetupRequest) -> bytes:
+        if setup.value >> 8 == 1:
+            return LOW_SPEED_DEVICE_DESCRIPTOR[: setup.length]
+        return super().descriptor_bytes(setup)
+
+    async def handle_packet(self, ctx, host, packet: list[int]) -> None:
+        if packet[0] == SOF:
+            # The PHY turns a bare SOF PID into the LS keep-alive. A frame
+            # number on a Low Speed wire would be an SOF packet, which an LS
+            # device must never see.
+            assert packet == [SOF], f"full SOF packet on a Low Speed bus: {packet}"
+            self.keep_alive_count += 1
+            return
+        if packet[0] == IN:
+            _, endpoint = decode_token(packet)
+            if endpoint == 0 and self.setup is not None and self.setup.length:
+                data = self.descriptor_bytes(self.setup)
+                self.control_chunk = data[self.control_offset : self.control_offset + 8]
+                self.awaiting_ack = "control-data"
+                await send_device_packet(
+                    ctx, host, data_packet(self.control_toggle, self.control_chunk)
+                )
+                return
+        if packet == [ACK] and self.awaiting_ack == "control-data":
+            self.control_offset += len(self.control_chunk)
+            self.control_toggle = DATA0 if self.control_toggle == DATA1 else DATA1
+            self.awaiting_ack = None
+            return
+        if packet[0] in (DATA0, DATA1) and self.pending_out is not None:
+            # A new SETUP restarts the data stage.
+            self.control_offset = 0
+            self.control_toggle = DATA1
+        await super().handle_packet(ctx, host, packet)
+
+
+def test_low_speed_mouse_end_to_end() -> None:
+    timing = HostTiming.simulation()
+    host = BoundedMouseHost(timing=timing)
+    simulation = Simulator(host)
+    simulation.add_clock(1e-6, domain="usb")
+
+    async def bench(ctx) -> None:
+        mouse = LowSpeedUTMIMouse()
+        ctx.set(host.utmi.tx_ready, 1)
+        ctx.set(host.utmi.vbus_valid, 0)
+        ctx.set(host.utmi.line_state, 0)
+        ctx.set(host.report_ready, 0)
+
+        await ctx.tick("usb")
+        for _ in range(timing.vbus_discharge_cycles):
+            await ctx.tick("usb")
+        ctx.set(host.utmi.vbus_valid, 1)
+        ctx.set(host.utmi.line_state, 0b10)  # D- high: a Low Speed pull-up
+        for _ in range(timing.attach_stable_cycles):
+            await ctx.tick("usb")
+        for _ in range(timing.reset_cycles):
+            assert ctx.get(host.utmi.op_mode) == 2
+            await ctx.tick("usb")
+        assert ctx.get(host.low_speed)
+        assert not ctx.get(host.high_speed)
+        assert ctx.get(host.utmi.xcvr_select) == 0b10
+        assert ctx.get(host.utmi.term_select)
+        assert ctx.get(host.utmi.op_mode) == 0
+
+        await run_bus_until(ctx, host, mouse, lambda: mouse.address == 1)
+        await observe_address_recovery(ctx, host, mouse, timing)
+        await run_bus_until(
+            ctx,
+            host,
+            mouse,
+            lambda: bool(ctx.get(host.enumerated) and mouse.configuration == 7),
+            packet_limit=1_000,
+        )
+        assert ctx.get(host.error_code) == HostError.NONE
+        assert mouse.enumeration_count == 1
+
+        await run_bus_until(ctx, host, mouse, lambda: mouse.report_ack_count == 1)
+        assert mouse.keep_alive_count > 0
+        for _ in range(20):
+            if ctx.get(host.report_valid):
+                break
+            await ctx.tick("usb")
+        else:
+            raise AssertionError("poller did not expose the Low Speed report")
+        assert ctx.get(host.low_speed)
 
     simulation.add_testbench(bench)
     simulation.run()

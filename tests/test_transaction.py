@@ -60,7 +60,9 @@ def data_packet(pid_byte: int, payload: list[int]) -> list[int]:
     return [pid_byte, *payload, crc & 0xFF, crc >> 8]
 
 
-def simulate(bench, timing: HostTiming | None = None, *, high_speed: int = 0) -> None:
+def simulate(
+    bench, timing: HostTiming | None = None, *, high_speed: int = 0, low_speed: int = 0
+) -> None:
     dut = USBHostTransactionEngine(timing=timing or HostTiming.simulation())
     simulation = Simulator(dut)
     simulation.add_clock(1e-6, domain="usb")
@@ -69,6 +71,7 @@ def simulate(bench, timing: HostTiming | None = None, *, high_speed: int = 0) ->
         ctx.set(dut.connected, 1)
         ctx.set(dut.utmi.tx_ready, 1)
         ctx.set(dut.high_speed, high_speed)
+        ctx.set(dut.low_speed, low_speed)
         await bench(ctx, dut)
 
     simulation.add_testbench(wrapped)
@@ -320,6 +323,27 @@ def test_sof_waits_for_transmitted_token_to_drain_before_done() -> None:
     simulate(bench, timing)
 
 
+def test_low_speed_sof_is_a_bare_pid_for_the_phy_keep_alive() -> None:
+    # A USB3343 in Low Speed host mode turns an SOF PID into the keep-alive EOP
+    # (USB334x 6.4.1.2). Frame number and CRC5 have no place on a Low Speed
+    # wire, so the transmit ends after the PID byte. Other tokens are whole.
+    async def bench(ctx, dut) -> None:
+        ctx.set(dut.sof, 1)
+        ctx.set(dut.frame, 0x345)
+        ctx.set(dut.start, 1)
+        await ctx.tick("usb")
+        ctx.set(dut.start, 0)
+        ctx.set(dut.sof, 0)
+        assert await receive_tx_packet(ctx, dut) == [SOF_PID | (~SOF_PID & 0xF) << 4]
+        await wait_done(ctx, dut)
+        assert ctx.get(dut.status) == TransactionStatus.SUCCESS
+
+        await start_transaction(ctx, dut, IN_PID, toggle=1)
+        assert await receive_tx_packet(ctx, dut) == token_packet(IN_PID)
+
+    simulate(bench, low_speed=1)
+
+
 def test_consecutive_outbound_transactions_do_not_queue_a_ghost_packet() -> None:
     setup = [0x80, 6, 0, 1, 0, 0, 8, 0]
 
@@ -469,6 +493,31 @@ def test_in_accepts_maximum_packet_at_full_speed_utmi_cadence() -> None:
     simulate(bench)
 
 
+def test_in_accepts_maximum_packet_at_low_speed_utmi_cadence() -> None:
+    # An 8-byte Low Speed packet takes longer on the wire than a 64-byte Full
+    # Speed one: PID, 8 data bytes and CRC16 at one byte per 320 clocks (8 LS
+    # bits at 60 MHz) outlast the Full Speed bound, so the response deadline
+    # must cover it or the transfer times out halfway through.
+    payload = list(range(8))
+
+    async def bench(ctx, dut) -> None:
+        await start_transaction(ctx, dut, IN_PID)
+        await receive_tx_packet(ctx, dut)
+        await send_rx_packet(
+            ctx,
+            dut,
+            data_packet(DATA0, payload),
+            byte_interval=320,
+        )
+        assert await receive_tx_packet(ctx, dut) == [ACK]
+        await wait_done(ctx, dut)
+        assert ctx.get(dut.status) == TransactionStatus.SUCCESS
+        assert ctx.get(dut.rx_length) == 8
+        assert [await read_rx(ctx, dut, index) for index in range(8)] == payload
+
+    simulate(bench, low_speed=1)
+
+
 def test_in_reports_overflow_for_more_than_64_bytes() -> None:
     async def bench(ctx, dut) -> None:
         await start_transaction(ctx, dut, IN_PID)
@@ -597,6 +646,66 @@ def test_high_speed_drain_uses_the_high_speed_interpacket_delay() -> None:
         assert ctx.get(dut.status) == TransactionStatus.SUCCESS
 
     simulate(bench, timing, high_speed=1)
+
+
+def test_low_speed_drain_uses_the_low_speed_interpacket_delay() -> None:
+    """A Low Speed token takes eight times as long to serialise as a Full Speed one."""
+    timing = replace(
+        HostTiming.simulation(),
+        interpacket_delay_cycles=4,
+        hs_interpacket_delay_cycles=2,
+        ls_interpacket_delay_cycles=20,
+    )
+
+    async def bench(ctx, dut) -> None:
+        await start_transaction(ctx, dut, IN_PID, toggle=1)
+        assert await receive_tx_packet(ctx, dut) == token_packet(IN_PID)
+        await send_rx_packet(ctx, dut, data_packet(DATA1, [0x10]))
+        assert await receive_tx_packet(ctx, dut) == [ACK]
+
+        for _ in range(timing.ls_interpacket_delay_cycles):
+            assert ctx.get(dut.busy)
+            assert not ctx.get(dut.done)
+            await ctx.tick("usb")
+
+        await wait_done(ctx, dut)
+        assert ctx.get(dut.status) == TransactionStatus.SUCCESS
+
+    simulate(bench, timing, low_speed=1)
+
+
+def _ack_gap(*, low_speed: int) -> int:
+    """Clocks from the end of an IN data packet to the host's ACK."""
+    gap: list[int] = []
+
+    async def bench(ctx, dut) -> None:
+        await start_transaction(ctx, dut, IN_PID, toggle=1)
+        assert await receive_tx_packet(ctx, dut) == token_packet(IN_PID)
+        await send_rx_packet(ctx, dut, data_packet(DATA1, [0x10]))
+        cycles = 0
+        while not ctx.get(dut.utmi.tx_valid):
+            cycles += 1
+            assert cycles < 1_000, "no ACK"
+            await ctx.tick("usb")
+        assert ctx.get(dut.utmi.tx_data) == ACK
+        gap.append(cycles)
+
+    simulate(bench, low_speed=low_speed)
+    return gap[0]
+
+
+def test_low_speed_ack_waits_two_low_speed_bit_times() -> None:
+    # USB 2.0 7.1.18.1: at least two bit times between EOP and the response.
+    # At Low Speed that is 80 clocks at 60 MHz; the Full Speed turnaround (or
+    # upstream LUNA's LS branch, which uses the High Speed constant) lands the
+    # ACK on top of the mouse's EOP and the mouse never sees it.
+    assert _ack_gap(low_speed=1) >= 80 - 1
+    assert _ack_gap(low_speed=0) < 80 - 1
+
+
+def test_hardware_timing_low_speed_delay_is_eight_full_speed_ones() -> None:
+    timing = HostTiming.hardware()
+    assert timing.ls_interpacket_delay_cycles == 8 * timing.interpacket_delay_cycles == 1600
 
 
 def test_full_speed_drain_is_unaffected_by_the_high_speed_constant() -> None:

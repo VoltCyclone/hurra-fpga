@@ -101,11 +101,21 @@ static bool sink_ready(void *ctx)
 }
 
 static bool g_abs_expect_hold[SINK_MAX];
+// The hold timer runs out between kmcmd reading it and the sink enqueueing.
+static bool g_abs_hold_expires_on_send;
 
 static bool sink_absolute(void *ctx, uint8_t mask, const int16_t normalized[KMCMD_PAD_CHANNELS],
                           bool expect_hold)
 {
     (void)ctx;
+    if (g_abs_hold_expires_on_send) {
+        g_abs_hold_active = false;
+        g_abs_hold_expires_on_send = false;
+    }
+    // As the session: a hold the caller counted on has already been released.
+    if (expect_hold && !g_abs_hold_active) {
+        return false;
+    }
     if (g_refuse_after == 0u) {
         return false;
     }
@@ -164,6 +174,7 @@ static void setup(void)
     g_abs_hold_ms = 0u;
     g_abs_hold_count = 0u;
     g_abs_hold_active = false;
+    g_abs_hold_expires_on_send = false;
     g_ready = true;
     g_device_class = KMCMD_DEVICE_MOUSE;
     g_refuse_after = 0xFFFFFFFFu;
@@ -265,8 +276,7 @@ static void test_defaults_are_correct_before_init(void)
     assert(kmcmd_line("km.left()", reply, sizeof(reply)) == KMCMD_HANDLED);
     assert(strstr(reply, ">>>") != NULL);
 
-    // And a click with a hold must refuse rather than guess a report rate,
-    // because an uninitialised rate is zero and there is no honest conversion.
+    // And a click is refused while no sink is bound.
     memset(reply, 0, sizeof(reply));
     assert(kmcmd_line("km.click(1,1,50)", reply, sizeof(reply)) == KMCMD_HANDLED);
     assert(strstr(reply, "!") != NULL);
@@ -513,6 +523,13 @@ static void test_segments_subdivide(void)
     drain();
     assert(g_step_count >= 64u);
     assert(total_dx() == 65);
+
+    // Shorter than its segment count: one unit per step, not one jump.
+    setup();
+    line("km.move(10,0,64)");
+    drain();
+    assert(g_step_count == 10u);
+    assert(total_dx() == 10);
 }
 
 // Bezier control points are accepted (a real MAKCU host sends them) but the
@@ -1268,6 +1285,18 @@ static void test_pad_hold_arms_the_sink_timer_and_clears_the_mirror(void)
     assert(line("pad.release()") == KMCMD_HANDLED);
     assert(g_abs_count == 2u);
     assert(g_abs_masks[1] == 0u);
+
+    // The timer runs out just as the release is sent. The release holds
+    // nothing, so it must not be refused as busy and leave the mirror held.
+    pad_setup();
+    line("pad.lx(300)");
+    assert(line("pad.hold(250)") == KMCMD_HANDLED);
+    g_abs_hold_expires_on_send = true;
+    assert(line("pad.release()") == KMCMD_HANDLED);
+    assert(!replied("busy"));
+    assert(g_abs_count == 2u);
+    assert(g_abs_masks[1] == 0u);
+    assert(!g_abs_expect_hold[1]);
 
     pad_setup();
     line("pad.lx(300)");

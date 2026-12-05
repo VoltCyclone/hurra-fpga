@@ -4,6 +4,7 @@ from amaranth import Cat, Elaboratable, Module, Mux, ResetInserter, Signal
 from luna.gateware.usb.usb2.device import USBDevice
 from luna.gateware.usb.usb2.endpoints.stream import USBStreamInEndpoint, USBStreamOutEndpoint
 
+from . import luna_compat
 from .descriptors import (
     DESCRIPTOR_ENTRY_COUNT,
     MAX_ENDPOINTS,
@@ -288,6 +289,12 @@ class MouseCloneDevice(Elaboratable):
         # ``speed`` is LUNA's negotiated result (USBSpeed: 0=HIGH, 1=FULL,
         # 2=LOW), driven by its USBResetSequencer after the chirp handshake.
         self.full_speed_only = Signal(init=1)
+        #: Present a Low Speed device: LUNA puts the PHY in LS with TermSelect
+        #: 1, which on the USB3343 is the 1.5 kOhm pull-up on D- (USB334x Table
+        #: 5.1), so the PC sees a genuine Low Speed attach. Takes precedence
+        #: over ``full_speed_only``. Only sampled while the clone is
+        #: disconnected, and the clone reconnects on every new device.
+        self.low_speed_only = Signal()
         self.speed = Signal(2, init=1)
 
         self.report_valid = Signal()
@@ -351,6 +358,8 @@ class MouseCloneDevice(Elaboratable):
         del platform
         m = Module()
 
+        # LUNA's interpacket timer drives High Speed delays at Low Speed.
+        luna_compat.install()
         m.submodules.device = device = USBDevice(bus=self._bus)
         m.submodules.relay = relay = self.relay
 
@@ -437,7 +446,10 @@ class MouseCloneDevice(Elaboratable):
             self.debug_control_tx_valid.eq(self._std_handler.interface.tx.valid),
             self.debug_control_stall.eq(self._std_handler.interface.handshakes_out.stall),
             device.connect.eq(self.connect & self.copy_done),
+            # luna_compat's sequencer is held in reset while disconnected, so
+            # nothing here needs to keep it off the PC's bus.
             device.full_speed_only.eq(self.full_speed_only),
+            device.low_speed_only.eq(self.low_speed_only),
             self.speed.eq(device.speed),
             relay.report_valid.eq(self.report_valid),
             relay.report_data.eq(self.report_data),

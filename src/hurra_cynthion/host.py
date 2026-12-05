@@ -280,6 +280,7 @@ class BoundedMouseHost(Elaboratable):
         #: Negotiated TARGET link speed. Re-exported so the top level can mirror
         #: it onto the AUX device, keeping the relay transparent.
         self.high_speed = self.enumerator.high_speed
+        self.low_speed = self.enumerator.low_speed
         #: Runtime override forcing the TARGET link to stay Full Speed.
         self.force_full_speed = self.enumerator.force_full_speed
         self.enumerating = self.enumerator.enumerating
@@ -380,16 +381,18 @@ class BoundedMouseHost(Elaboratable):
 
         enumerator = self.enumerator
         # "The PHY is configured for normal operation at the negotiated speed",
-        # not "the PHY is configured for Full Speed". Both speeds use op_mode
-        # NORMAL and differ only in transceiver and termination select: 1/1 at
-        # Full Speed, 0/0 at High Speed. The reset window and chirp drive are
-        # excluded by op_mode alone, which is 2 there.
-        full_speed_config = ~enumerator.high_speed
+        # not "the PHY is configured for Full Speed". Every speed uses op_mode
+        # NORMAL and differs only in transceiver and termination select: 1/1
+        # at Full Speed, 0/0 at High Speed, 2/1 at Low Speed. The reset window
+        # and chirp drive are excluded by op_mode alone, which is 2 there.
         normal_operation = (
             enumerator.connected
             & (enumerator.phy_op_mode == 0)
-            & (enumerator.phy_xcvr_select == full_speed_config)
-            & (enumerator.phy_term_select == full_speed_config)
+            & (
+                enumerator.phy_xcvr_select
+                == Mux(enumerator.high_speed, 0, Mux(enumerator.low_speed, 2, 1))
+            )
+            & (enumerator.phy_term_select == ~enumerator.high_speed)
         )
 
         polling_active = Cat(*[p.active for p in self.pollers]).any()
@@ -441,6 +444,7 @@ class BoundedMouseHost(Elaboratable):
             self.scheduler.enable.eq(normal_operation & enumerator.traffic_enable),
             self.scheduler.high_speed.eq(enumerator.high_speed),
             self.transaction.high_speed.eq(enumerator.high_speed),
+            self.transaction.low_speed.eq(enumerator.low_speed),
             self.scheduler.token_ready.eq(self.arbiter.sof_ready),
             # The relay pre-empts the pollers only while the control engine is
             # actually working for it -- not while it waits on the AUX host's

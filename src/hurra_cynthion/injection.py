@@ -932,6 +932,12 @@ class ReportInjectionEngine(Elaboratable):
         m.d.usb += self.command_committed.eq(0)
         m.d.usb += self.absolute_commit_pulse.eq(0)
 
+        # An SOF the FSM is too busy to start a scan for waits for the next
+        # one: a command's scan, or a report's, can be under way at any point
+        # in a frame. CAPTURE clears it when it starts the scan.
+        with m.If(self.sof_tick):
+            m.d.usb += deferred_sof.eq(1)
+
         # Ahead of the FSM, whose own assignments to these take precedence.
         with m.If(~any_command_valid | self.command_unserved):
             m.d.usb += command_scanned.eq(0)
@@ -1418,7 +1424,15 @@ class ReportInjectionEngine(Elaboratable):
                     state_write_click_release_target.eq(
                         Mux(
                             button_targets_q,
-                            self.millisecond_count + self.button_hold_ms,
+                            # +1: the press can land anywhere in the current
+                            # millisecond, so counting from it alone gave
+                            # (N-1, N] ms, and at High Speed a 1 ms hold could
+                            # end one microframe later. This gives (N, N+1].
+                            # On a NATIVE_ONLY map the hold also runs while the
+                            # device is still, so a press that never rode a
+                            # native report is released unseen; the firmware
+                            # sends no timed click to a pad.
+                            self.millisecond_count + self.button_hold_ms + 1,
                             captured_click_release_target,
                         )
                     ),
@@ -1857,14 +1871,10 @@ class ReportInjectionEngine(Elaboratable):
                     buffer_read_address.eq(0),
                     buffer_read_enable.eq(1),
                 ]
-                with m.If(self.sof_tick):
-                    m.d.usb += deferred_sof.eq(1)
                 m.next = "CACHE_COPY"
 
             with m.State("CACHE_COPY"):
                 m.d.comb += template_cache_write_enable.eq(1)
-                with m.If(self.sof_tick):
-                    m.d.usb += deferred_sof.eq(1)
                 with m.If(cache_copy_index == report_length - 1):
                     m.next = "CAPTURE"
                 with m.Else():

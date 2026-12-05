@@ -9,9 +9,9 @@ from luna.gateware.usb.usb2.packet import (
     USBDataPacketReceiver,
     USBHandshakeDetector,
     USBHandshakeGenerator,
-    USBInterpacketTimer,
 )
 
+from .luna_compat import USBInterpacketTimer
 from .timing import HostTiming
 from .token import SOF_PID, USBTokenGenerator
 from .types import TransactionStatus
@@ -23,16 +23,33 @@ DATA0_PID = 0x3
 DATA1_PID = 0xB
 _DEFAULT_TIMING = HostTiming.hardware()
 _FULL_SPEED_BIT_RATE = 12_000_000
+_LOW_SPEED_BIT_RATE = 1_500_000
 _MAX_RX_PACKET_BYTES = 1 + 64 + 2  # PID, payload, and CRC16.
+_MAX_LS_RX_PACKET_BYTES = 1 + 8 + 2  # Low Speed payloads are at most 8 bytes.
+
+
+def _packet_wire_cycles(timing: HostTiming, bit_rate: int, packet_bytes: int) -> int:
+    clocks_per_bit = max(1, (timing.clock_hz + bit_rate - 1) // bit_rate)
+    unstuffed_bits = 8 + (packet_bytes * 8)  # SYNC plus packet bytes.
+    wire_bits = unstuffed_bits + ((unstuffed_bits + 5) // 6) + 3  # Bit stuffing and EOP.
+    return wire_bits * clocks_per_bit
 
 
 def _response_deadline_cycles(timing: HostTiming) -> int:
-    """Bound response start plus a worst-case full-speed packet on UTMI."""
-    clocks_per_bit = max(1, (timing.clock_hz + _FULL_SPEED_BIT_RATE - 1) // _FULL_SPEED_BIT_RATE)
-    unstuffed_bits = 8 + (_MAX_RX_PACKET_BYTES * 8)  # SYNC plus packet bytes.
-    wire_bits = unstuffed_bits + ((unstuffed_bits + 5) // 6) + 3  # Bit stuffing and EOP.
+    """Bound response start plus the longest packet either slow speed can send.
+
+    A 64-byte Full Speed packet and an 8-byte Low Speed one are close (about
+    3,200 and 4,600 clocks at 60 MHz); one bound covers both.
+    """
     detector_grace_cycles = 2
-    return timing.transaction_timeout_cycles + wire_bits * clocks_per_bit + detector_grace_cycles
+    return (
+        timing.transaction_timeout_cycles
+        + max(
+            _packet_wire_cycles(timing, _FULL_SPEED_BIT_RATE, _MAX_RX_PACKET_BYTES),
+            _packet_wire_cycles(timing, _LOW_SPEED_BIT_RATE, _MAX_LS_RX_PACKET_BYTES),
+        )
+        + detector_grace_cycles
+    )
 
 
 class USBHostTransactionPort:
@@ -55,6 +72,8 @@ class USBHostTransactionPort:
         #: timing; the byte-level data path is speed-agnostic because UTMI is
         #: always 8 bits wide and the packet stages are ready/valid streams.
         self.high_speed = Signal()
+        #: The device is Low Speed. Only meaningful with high_speed clear.
+        self.low_speed = Signal()
         #: Raw transmitter access for the enumerator's high-speed chirp, which
         #: is line signalling rather than a packet and so has no place in this
         #: engine's FSM. It passes through here only because this engine owns
@@ -150,7 +169,12 @@ class USBHostTransactionEngine(USBHostTransactionPort, Elaboratable):
         # The comparisons below are already ``>=``, so a speed change mid-count
         # settles rather than stalling.
         _gap_width = range(
-            max(self.timing.interpacket_delay_cycles, self.timing.hs_interpacket_delay_cycles) + 1
+            max(
+                self.timing.interpacket_delay_cycles,
+                self.timing.hs_interpacket_delay_cycles,
+                self.timing.ls_interpacket_delay_cycles,
+            )
+            + 1
         )
         data_gap_counter = Signal(_gap_width)
         ack_drain_counter = Signal(_gap_width)
@@ -158,7 +182,11 @@ class USBHostTransactionEngine(USBHostTransactionPort, Elaboratable):
         interpacket_limit = Mux(
             self.high_speed,
             self.timing.hs_interpacket_delay_cycles,
-            self.timing.interpacket_delay_cycles,
+            Mux(
+                self.low_speed,
+                self.timing.ls_interpacket_delay_cycles,
+                self.timing.interpacket_delay_cycles,
+            ),
         )
 
         expected_pid = Mux(tx_toggle, DATA1_PID, DATA0_PID)
@@ -177,6 +205,9 @@ class USBHostTransactionEngine(USBHostTransactionPort, Elaboratable):
             self._token_generator.address.eq(token_address),
             self._token_generator.endpoint.eq(token_endpoint),
             self._token_generator.frame.eq(token_frame),
+            # Low Speed has no SOF packet on the wire: the PHY turns a bare SOF
+            # PID into the keep-alive EOP that stops the device suspending.
+            self._token_generator.pid_only.eq(self.low_speed & (token_pid == SOF_PID)),
             self._token_generator.tx_ready.eq(0),
             self._data_generator.data_pid.eq(tx_toggle),
             self._data_generator.stream.payload.eq(self.tx_payload),
@@ -188,7 +219,13 @@ class USBHostTransactionEngine(USBHostTransactionPort, Elaboratable):
             self._handshake_generator.issue_nak.eq(0),
             self._handshake_generator.issue_stall.eq(0),
             self._handshake_generator.tx.ready.eq(0),
-            self._interpacket_timer.speed.eq(Mux(self.high_speed, USBSpeed.HIGH, USBSpeed.FULL)),
+            self._interpacket_timer.speed.eq(
+                Mux(
+                    self.high_speed,
+                    USBSpeed.HIGH,
+                    Mux(self.low_speed, USBSpeed.LOW, USBSpeed.FULL),
+                )
+            ),
             self._engine_timer.start.eq(timer_start),
             timer_start.eq(0),
             self._tx_data_crc.rx_valid.eq(0),

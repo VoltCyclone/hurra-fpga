@@ -374,10 +374,9 @@ static bool km_relative(void *ctx, int16_t dx, int16_t dy, int16_t wheel, int16_
 static bool km_buttons(void *ctx, uint32_t mask, uint32_t hold_ms)
 {
     (void)ctx;
-    // hold_ms is a u16 on the wire. kmcmd derives it from a click's
-    // requested hold in milliseconds x the declared report rate, so a long
-    // enough hold can exceed it; clamp rather than wrap, because a wrapped hold
-    // would release the button almost immediately and look like a dropped click.
+    // hold_ms is a u16 on the wire. kmcmd already clamps a click's hold to it;
+    // clamp here too rather than wrap, because a wrapped hold would release
+    // the button almost immediately and look like a dropped click.
     const uint32_t hold = (hold_ms > 0xffffu) ? 0xffffu : hold_ms;
     return link_inject_request_buttons((uint64_t)mask, (uint16_t)hold);
 }

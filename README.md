@@ -77,10 +77,10 @@ Any HID device with an interrupt-IN endpoint on a HID interface works, within th
 
 | | Limit |
 |---|---|
-| Speed | High Speed or Full Speed. Low Speed devices are refused. AUX mirrors TARGET. |
+| Speed | High, Full or Low Speed. AUX mirrors TARGET, so a Low Speed device is presented to the PC as a genuine Low Speed device (D- pull-up), never as Full Speed. Low Speed is simulation-tested only; see below. |
 | Topology | One device, plugged straight into TARGET-A. A hub fails enumeration. |
 | Interfaces | Up to 4. Alternate settings other than 0 are skipped. |
-| Interrupt-IN endpoints | Up to 4 on HID interfaces, max packet 64 bytes. Numbers 1..15, each used once. |
+| Interrupt-IN endpoints | Up to 4 on HID interfaces, max packet 64 bytes (8 at Low Speed). Numbers 1..15, each used once. |
 | Descriptors | Configuration up to 1024 bytes. Report descriptor up to 2048 bytes per interface. |
 | Audio interfaces | Tolerated, as on a DS4. Their endpoints are not relayed. |
 
@@ -94,6 +94,20 @@ On the PC's side:
   unmodified. A PC bus reset or SET_CONFIGURATION returns the device to report protocol and
   discards queued reports.
 - Vendor requests are STALLed, which keeps the PC away from the device's firmware-update path.
+
+### Low Speed
+
+A device that attaches with D- high is hosted at Low Speed: the USB3343 runs in its Host LS
+setting (XcvrSelect 10b, TermSelect 1, both pull-downs), the host uses Low Speed turnaround
+and interpacket timing, and it sends the SOF PID alone, which the USB3343 turns into the Low
+Speed keep-alive. The clone on AUX then attaches to the PC with the USB3343's Peripheral LS
+setting, which switches in the 1.5 kOhm pull-up on D-. LUNA 0.2.3 times Low Speed packets
+with its High Speed constants; `luna_compat` replaces that timer.
+
+None of this has run on hardware yet. Before relying on it, check with a real Low Speed mouse
+and a protocol analyser that the keep-alive is a bare EOP every millisecond, that the PC
+reports the clone as Low Speed (USBView "Low", or 1.5M in `lsusb -t`), and that the device's
+turnaround timing holds.
 
 ## Injection
 

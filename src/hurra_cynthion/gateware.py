@@ -1124,6 +1124,10 @@ class CynthionMouseHostTop(Elaboratable):
         # which for 8-byte reports buys nothing.
         m.d.comb += [
             device.full_speed_only.eq(speed_policy[0] | ~host.high_speed),
+            # A Low Speed device is cloned at Low Speed: presenting it at Full
+            # Speed would be a visible difference to the PC, and its 8-byte
+            # endpoints and LS bInterval only make sense at its own speed.
+            device.low_speed_only.eq(host.low_speed),
             # Bit 1 pins TARGET to Full Speed by suppressing the chirp. AUX
             # follows through the mirror above, so this one bit returns the
             # whole relay to the Full Speed behaviour. It was declared in the

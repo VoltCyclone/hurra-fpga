@@ -538,17 +538,161 @@ def test_duplicate_string_indexes_are_fetched_once() -> None:
     simulate(bench)
 
 
-def test_rejects_stable_low_speed_attachment() -> None:
-    async def bench(ctx, dut, control, timing) -> None:
+LOW_SPEED_DEVICE = DEVICE[:7] + bytes([8]) + DEVICE[8:]
+
+
+async def attach_low_speed_and_reset(ctx, dut, timing) -> None:
+    """Attach with D- high (a Low Speed pull-up) and ride out the reset."""
+    await ctx.tick("usb")
+    for _ in range(timing.vbus_discharge_cycles):
         await ctx.tick("usb")
-        for _ in range(timing.vbus_discharge_cycles):
+    ctx.set(dut.line_state, 0b10)
+    for _ in range(timing.attach_stable_cycles):
+        await ctx.tick("usb")
+    for _ in range(timing.reset_cycles):
+        assert ctx.get(dut.phy_op_mode) == 2
+        await ctx.tick("usb")
+    # Host LS: the Low Speed transceiver, TermSelect 1, both pull-downs.
+    assert ctx.get(dut.low_speed)
+    assert not ctx.get(dut.high_speed)
+    assert ctx.get(dut.speed) == 2
+    assert ctx.get(dut.phy_xcvr_select) == 0b10
+    assert ctx.get(dut.phy_term_select)
+    assert ctx.get(dut.phy_op_mode) == 0
+    assert ctx.get(dut.dp_pulldown) and ctx.get(dut.dm_pulldown)
+
+
+def _low_speed_requests(**kwargs) -> list[Request]:
+    return [
+        replace(request, max_packet_size=8)
+        for request in descriptor_requests(device=LOW_SPEED_DEVICE, **kwargs)
+    ]
+
+
+def test_enumerates_a_low_speed_mouse() -> None:
+    # A Low Speed device idles with D- high. Its idle J reads as the K a chirp
+    # is detected by, so it must never be taken for a High Speed chirp.
+    async def bench(ctx, dut, control, timing) -> None:
+        await attach_low_speed_and_reset(ctx, dut, timing)
+        await serve_all(ctx, dut, control, _low_speed_requests())
+        await settle(ctx)
+        assert ctx.get(dut.ready)
+        assert ctx.get(dut.error_code) == HostError.NONE
+        assert ctx.get(dut.low_speed)
+        assert not ctx.get(dut.high_speed)
+        assert ctx.get(dut.ep0_max_packet) == 8
+        assert ctx.get(dut.ep_count) == 1
+        assert ctx.get(dut.ep_max_packet[0]) == 8
+
+        # Detach (SE0) clears the speed with the rest of the session.
+        ctx.set(dut.line_state, 0)
+        for _ in range(timing.detach_stable_cycles + 4):
             await ctx.tick("usb")
-        ctx.set(dut.line_state, 2)
-        for _ in range(timing.attach_stable_cycles + 1):
+        assert not ctx.get(dut.connected)
+        assert not ctx.get(dut.low_speed)
+
+    simulate(bench)
+
+
+def test_a_device_swapped_for_another_speed_during_reset_is_reattached() -> None:
+    # The host drives SE0 through the reset, which hides a detach. A Low Speed
+    # device swapped for a Full Speed one there used to keep the LS latch
+    # through every retry, waiting for an LS idle the new device never shows,
+    # and end in CONTROL_FAILURE until the next unplug.
+    timing = replace(HostTiming.simulation(), clock_hz=400)  # 200-cycle recovery budget
+
+    async def bench(ctx, dut, control, timing) -> None:
+        await attach_low_speed_and_reset(ctx, dut, timing)
+        ctx.set(dut.line_state, _FS_J)
+        for _ in range(timing.clock_hz // 2 + 2):
             await ctx.tick("usb")
-        assert ctx.get(dut.error_code) == HostError.UNSUPPORTED_SPEED
+        assert not ctx.get(dut.low_speed)
+        for _ in range(timing.attach_stable_cycles + timing.reset_cycles + 2):
+            await ctx.tick("usb")
+        assert ctx.get(dut.connected)
+        assert not ctx.get(dut.low_speed)
+        assert ctx.get(dut.phy_xcvr_select) == 0b01
+        assert ctx.get(dut.error_code) == HostError.NONE
+
+    simulate_with(timing, bench)
+
+
+_FS_J = 0b01
+_FS_K = 0b10  # the same D- high as Low Speed idle
+
+
+def test_a_k_at_the_recovery_deadline_is_not_a_speed_swap() -> None:
+    # A Full Speed device that fails recovery, sampled at the deadline during
+    # a K. Every K run is shorter than the deglitch time, as inside a SOF, so
+    # it must not read as a Low Speed device's idle.
+    timing = replace(HostTiming.simulation(), clock_hz=400)  # 200-cycle recovery budget
+    assert timing.detach_stable_cycles == 3
+
+    async def bench(ctx, dut, control, timing) -> None:
+        await power_attach_and_reset(ctx, dut, timing)
+        for cycle in range(timing.clock_hz // 2 + 2):
+            ctx.set(dut.line_state, _SE0 if cycle % 3 == 2 else _FS_K)
+            await ctx.tick("usb")
+        assert ctx.get(dut.connected)
+        assert not ctx.get(dut.low_speed)
+        assert ctx.get(dut.enum_attempt) == 1
+        assert ctx.get(dut.error_code) == HostError.NONE
+
+    simulate_with(timing, bench)
+
+
+def test_a_device_whose_idle_keeps_flipping_runs_out_of_attempts() -> None:
+    # Each flip re-latches the speed, but it is still a retry: a device that
+    # shows the other speed's idle after every reset ends in CONTROL_FAILURE
+    # rather than resetting the port forever.
+    timing = replace(HostTiming.simulation(), clock_hz=400)
+
+    async def bench(ctx, dut, control, timing) -> None:
+        await attach_low_speed_and_reset(ctx, dut, timing)
+        budget = MAX_ENUM_ATTEMPTS * (timing.reset_cycles + timing.clock_hz) * 2
+        for _ in range(budget):
+            if ctx.get(dut.phy_op_mode) == 2:
+                ctx.set(dut.line_state, _SE0)  # the host's reset
+            else:
+                ctx.set(dut.line_state, _LS_J if not ctx.get(dut.low_speed) else _FS_J)
+            await ctx.tick("usb")
+            if ctx.get(dut.error_code) == HostError.CONTROL_FAILURE:
+                break
+        assert ctx.get(dut.error_code) == HostError.CONTROL_FAILURE
+
+    simulate_with(timing, bench)
+
+
+_SE0 = 0b00
+_LS_J = 0b10
+
+
+def test_a_low_speed_device_with_a_large_ep0_is_malformed() -> None:
+    # Low Speed EP0 is exactly 8 bytes (USB 2.0 5.5.3).
+    async def bench(ctx, dut, control, timing) -> None:
+        await attach_low_speed_and_reset(ctx, dut, timing)
+        await serve_request(ctx, dut, control, Request(0, 0x80, 6, 0x0100, 0, 8, 8, DEVICE[:8]))
+        await settle(ctx, 8)
+        assert ctx.get(dut.error_code) == HostError.MALFORMED_DESCRIPTOR
         assert not ctx.get(dut.ready)
-        assert not ctx.get(control.start)
+
+    simulate(bench)
+
+
+def test_a_low_speed_interrupt_endpoint_over_8_bytes_is_unsupported() -> None:
+    # The clone re-presents the device at Low Speed, where an interrupt
+    # endpoint carries at most 8 bytes (USB 2.0 5.7.3).
+    configuration = bytearray(mouse_configuration())
+    configuration[31] = 16  # wMaxPacketSize of the one interrupt-IN endpoint
+    assert configuration[27:29] == bytes([7, 5])
+
+    async def bench(ctx, dut, control, timing) -> None:
+        await attach_low_speed_and_reset(ctx, dut, timing)
+        requests = _low_speed_requests(configuration=bytes(configuration))
+        await serve_all(ctx, dut, control, requests[:5])
+        await settle(ctx, 16)
+        assert not ctx.get(dut.ready)
+        assert ctx.get(dut.error_code) != HostError.NONE
 
     simulate(bench)
 
@@ -1199,6 +1343,7 @@ CHIRP_TIMING = replace(
     chirp_detect_cycles=2,
     chirp_drive_cycles=3,
     chirp_timeout_cycles=20,
+    chirp_end_timeout_cycles=200,
 )
 
 
@@ -1403,6 +1548,31 @@ def test_momentary_k_shorter_than_the_qualifier_is_not_a_chirp() -> None:
         assert not ctx.get(dut.high_speed)
 
     simulate_with(CHIRP_TIMING, bench)
+
+
+@pytest.mark.parametrize(
+    "timing",
+    # The default profile's reset is shorter than the chirp-end limit, so the
+    # reset counter has to be wide enough for the limit, not just the reset.
+    [CHIRP_TIMING, HostTiming.simulation()],
+    ids=["chirp", "default"],
+)
+def test_a_k_that_never_ends_is_not_waited_out_forever(timing: HostTiming) -> None:
+    """A K held through the reset reads as a device chirp, but no chirp lasts
+    that long: the host gives up on High Speed and finishes the reset."""
+
+    async def bench(ctx, dut, control, timing) -> None:
+        await power_and_attach(ctx, dut, timing)
+        ctx.set(dut.line_state, 0b10)
+        for _ in range(2 * (timing.reset_cycles + timing.chirp_end_timeout_cycles)):
+            await ctx.tick("usb")
+            assert not ctx.get(dut.chirp_tx_valid), "answered a K that never ended"
+            if ctx.get(dut.traffic_enable):
+                break
+        assert ctx.get(dut.traffic_enable), "still waiting for the chirp to end"
+        assert not ctx.get(dut.high_speed)
+
+    simulate_with(timing, bench)
 
 
 def test_high_speed_se0_is_idle_and_not_a_disconnect() -> None:
