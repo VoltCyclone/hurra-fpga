@@ -452,7 +452,7 @@ def test_not_ready_sends_idle_keeps_queued_message_and_discards_return() -> None
         y=0,
         wheel=0,
         pan=0,
-        hold_reports=0,
+        hold_ms=0,
     ).to_bytes()
     return_slot = pack_slot(INJ_TYPE_RELATIVE, 9, rx_payload)
 
@@ -557,7 +557,7 @@ def test_crc_invalid_return_slot_never_reaches_rx_queue() -> None:
         y=0,
         wheel=0,
         pan=0,
-        hold_reports=0,
+        hold_ms=0,
     ).to_bytes()
     valid_slot = pack_slot(INJ_TYPE_RELATIVE, 0x55, payload)
     invalid_slot = bytearray(valid_slot)
@@ -740,7 +740,7 @@ _RELATIVE_PAYLOAD = RelativePayload(
     y=-3,
     wheel=0,
     pan=0,
-    hold_reports=0,
+    hold_ms=0,
 )
 
 

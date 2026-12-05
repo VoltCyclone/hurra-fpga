@@ -103,11 +103,13 @@ class ReportInjectionEngine(Elaboratable):
         self.output_endpoint = Signal(4)
         self.output_report_id = Signal(8)
 
-        # USB-time scheduling inputs. The accepted-report count is supplied by
-        # the downstream integration so click duration follows successful
-        # report admission rather than elapsed SOFs.
+        # USB-time scheduling inputs. A timed click's hold is wall time: the
+        # integration supplies a free-running millisecond count, derived from
+        # the host's frame ticks. Counting accepted reports instead meant a
+        # mouse that NAKs while idle never released a click, and a hold sized
+        # for 8 reports/ms ran eight times long on a 1 kHz device.
         self.sof_tick = Signal()
-        self.accepted_report_count = Signal(32)
+        self.millisecond_count = Signal(32)
 
         #: Bit n: endpoint number n's interface is in boot protocol, so its
         #: reports are in the boot layout, not the one the map describes.
@@ -135,7 +137,7 @@ class ReportInjectionEngine(Elaboratable):
         self.button_endpoint = Signal(8)
         self.button_report_id = Signal(8)
         self.button_buttons = Signal(64)
-        self.button_hold_reports = Signal(16)
+        self.button_hold_ms = Signal(16)
         self.button_command_sequence = Signal(16)
 
         # Decoded physical-button suppression command.
@@ -381,7 +383,7 @@ class ReportInjectionEngine(Elaboratable):
         scan_click_active = scan_record_matches & scan_buttons_live & state_record.click_active
         scan_release_delta = Signal(32)
         m.d.comb += scan_release_delta.eq(
-            self.accepted_report_count - state_record.click_release_target
+            self.millisecond_count - state_record.click_release_target
         )
         scan_incoming_relative = (
             self.relative_valid
@@ -642,9 +644,7 @@ class ReportInjectionEngine(Elaboratable):
         captured_click_release_delta = Signal(32)
         captured_click_release_due = Signal()
         m.d.comb += [
-            captured_click_release_delta.eq(
-                self.accepted_report_count - captured_click_release_target
-            ),
+            captured_click_release_delta.eq(self.millisecond_count - captured_click_release_target),
             captured_click_release_due.eq(
                 captured_click_active & ~captured_click_release_delta[-1]
             ),
@@ -1406,7 +1406,7 @@ class ReportInjectionEngine(Elaboratable):
                     transaction_click_release.eq(
                         Mux(
                             button_targets_q,
-                            (self.button_hold_reports != 0) & (self.button_buttons != 0),
+                            (self.button_hold_ms != 0) & (self.button_buttons != 0),
                             Mux(
                                 captured_click_release_due | clear_buttons,
                                 0,
@@ -1418,7 +1418,7 @@ class ReportInjectionEngine(Elaboratable):
                     state_write_click_release_target.eq(
                         Mux(
                             button_targets_q,
-                            self.accepted_report_count + self.button_hold_reports,
+                            self.millisecond_count + self.button_hold_ms,
                             captured_click_release_target,
                         )
                     ),

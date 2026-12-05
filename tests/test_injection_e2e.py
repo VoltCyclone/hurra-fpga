@@ -28,6 +28,7 @@ from hurra_cynthion.injection_wire import (
     INJ_RELATIVE_FLAG_WHEEL,
     INJ_RELATIVE_FLAG_X,
     INJ_TYPE_ABSOLUTE,
+    INJ_TYPE_BUTTON_STATE,
     INJ_TYPE_DESCRIPTOR_FRAGMENT,
     INJ_TYPE_MAP_BEGIN,
     INJ_TYPE_MAP_COMMIT,
@@ -37,6 +38,7 @@ from hurra_cynthion.injection_wire import (
     INJ_TYPE_REPORT_FRAGMENT,
     INJ_TYPE_TELEMETRY_CONFIG,
     AbsolutePayload,
+    ButtonStatePayload,
     DescriptorFragmentPayload,
     MapBeginPayload,
     MapCommitPayload,
@@ -332,7 +334,7 @@ async def drive_relative(
         y=0,
         wheel=0,
         pan=0,
-        hold_reports=0,
+        hold_ms=0,
     ).to_bytes()
     await send_rx(
         ctx,
@@ -360,7 +362,7 @@ async def drive_absolute(
         lease_generation=1,
         map_generation=map_generation,
         command_sequence=sequence,
-        hold_reports=0,
+        hold_ms=0,
         interface_number=0,
         endpoint_number=1,
         report_id=report_id,
@@ -672,7 +674,7 @@ def test_sequence_classification_is_stable_while_command_stalls_and_clears_on_lo
             y=0,
             wheel=0,
             pan=0,
-            hold_reports=0,
+            hold_ms=0,
         ).to_bytes()
         ctx.set(plane.rx_type, INJ_TYPE_RELATIVE)
         ctx.set(plane.rx_sequence, 0x05)
@@ -1081,7 +1083,7 @@ def test_link_loss_aborts_partial_rx_staging_before_decode_and_keeps_native_fail
             y=0,
             wheel=0,
             pan=0,
-            hold_reports=0,
+            hold_ms=0,
         ).to_bytes()
         ctx.set(plane.rx_type, INJ_TYPE_RELATIVE)
         ctx.set(plane.rx_sequence, 0x77)
@@ -1675,7 +1677,7 @@ def test_a_residual_that_never_drains_does_not_flood_or_hide_an_unservable_comma
                 y=0,
                 wheel=wheel,
                 pan=0,
-                hold_reports=0,
+                hold_ms=0,
             ).to_bytes()
             await send_rx(ctx, plane, INJ_TYPE_RELATIVE, payload, sequence=sequence)
 
@@ -1694,3 +1696,115 @@ def test_a_residual_that_never_drains_does_not_flood_or_hide_an_unservable_comma
         assert ctx.get(plane.invalid_rx_count) == before + 1
 
     run_simulation(bench)
+
+
+def _mouse_entries(*, descriptor_generation: int) -> list[MapEntryPayload]:
+    """Left button at bit 0, signed X in byte 1; report length 2."""
+    x = replace(
+        relative_x_entry(descriptor_generation=descriptor_generation, report_length=2),
+        entry_index=1,
+        bit_offset=8,
+    )
+    button = MapEntryPayload(
+        descriptor_generation=descriptor_generation,
+        map_generation=1,
+        entry_index=0,
+        interface_number=0,
+        endpoint_number=1,
+        report_id=0,
+        usage_page=0x09,
+        usage=1,
+        bit_offset=0,
+        bit_width=1,
+        flags=INJ_MAP_ENTRY_FLAG_BUTTON,
+        logical_minimum=0,
+        logical_maximum=1,
+        report_length=2,
+        channel=0,
+    )
+    return [button, x]
+
+
+async def _pulse_sof(ctx, plane, count: int) -> None:
+    for _ in range(count):
+        ctx.set(plane.sof_tick, 1)
+        await ctx.tick("usb")
+        ctx.set(plane.sof_tick, 0)
+        for _ in range(40):
+            await ctx.tick("usb")
+            assert not ctx.get(plane.output_valid), "a report went out early"
+
+
+def test_millisecond_count_follows_frames_at_full_speed_and_microframes_at_high_speed() -> None:
+    async def bench(ctx, harness) -> None:
+        plane = harness.plane
+        start = ctx.get(plane.millisecond_count)
+        for _ in range(3):
+            ctx.set(plane.sof_tick, 1)
+            await ctx.tick("usb")
+            ctx.set(plane.sof_tick, 0)
+            await ctx.tick("usb")
+        assert ctx.get(plane.millisecond_count) == start + 3
+
+        ctx.set(plane.high_speed, 1)
+        await ctx.tick("usb")
+        await ctx.tick("usb")
+        for tick in range(1, 17):
+            ctx.set(plane.sof_tick, 1)
+            await ctx.tick("usb")
+            ctx.set(plane.sof_tick, 0)
+            await ctx.tick("usb")
+            assert ctx.get(plane.millisecond_count) == start + 3 + tick // 8
+
+    run_simulation(bench)
+
+
+def _timed_click_on_an_idle_mouse(*, high_speed: bool) -> None:
+    # The mouse NAKs while idle, so no native report arrives after the press.
+    # The hold is counted in host frame time, not reports, so the release
+    # still goes out on time: 3 ms is 3 frames at Full Speed and 24
+    # microframes at High Speed.
+    ticks_per_ms = 8 if high_speed else 1
+
+    async def bench(ctx, harness) -> None:
+        plane = harness.plane
+        await initialize(ctx, plane)
+        ctx.set(plane.high_speed, int(high_speed))
+        await commit_entries(
+            ctx,
+            harness,
+            _mouse_entries(descriptor_generation=ctx.get(harness.store.descriptor_generation)),
+        )
+        payload = ButtonStatePayload(
+            lease_generation=1,
+            map_generation=1,
+            command_sequence=0x51,
+            target_frame=0,
+            interface_number=0,
+            endpoint_number=1,
+            report_id=0,
+            flags=0,
+            buttons=1,
+            hold_ms=3,
+        ).to_bytes()
+        await send_rx(ctx, plane, INJ_TYPE_BUTTON_STATE, payload, sequence=0x51)
+        assert await drain_output(ctx, plane, 2) == bytes([0x01, 0x00])
+        ctx.set(plane.rx_valid, 0)
+        assert ctx.get(plane.command_commit_count) == 1
+
+        ctx.set(plane.output_ready, 1)
+        await _pulse_sof(ctx, plane, 3 * ticks_per_ms - 1)
+        ctx.set(plane.sof_tick, 1)
+        await ctx.tick("usb")
+        ctx.set(plane.sof_tick, 0)
+        assert await drain_output(ctx, plane, 2) == bytes([0x00, 0x00])
+
+    run_simulation(bench)
+
+
+def test_a_timed_click_on_an_idle_full_speed_mouse_releases_after_its_hold() -> None:
+    _timed_click_on_an_idle_mouse(high_speed=False)
+
+
+def test_a_timed_click_on_an_idle_high_speed_mouse_releases_after_its_hold() -> None:
+    _timed_click_on_an_idle_mouse(high_speed=True)

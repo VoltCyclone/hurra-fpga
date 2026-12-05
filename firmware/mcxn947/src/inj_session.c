@@ -435,7 +435,7 @@ static void emit_absolute(inj_session_t *s, uint8_t slot[INJ_FRAME_SIZE], uint8_
     abs.lease_generation = header.lease_generation;
     abs.map_generation = header.map_generation;
     abs.command_sequence = header.command_sequence;
-    abs.hold_reports = 0u;  // v1: the FPGA ignores it; the hold is MCU-timed
+    abs.hold_ms = 0u;  // v1: the FPGA ignores it; the hold is MCU-timed
     abs.interface_number = header.interface_number;
     abs.endpoint_number = header.endpoint_number;
     abs.report_id = header.report_id;
@@ -482,13 +482,13 @@ bool inj_session_request_relative(inj_session_t *s, int16_t x, int16_t y,
     return true;
 }
 
-bool inj_session_request_buttons(inj_session_t *s, uint64_t mask, uint16_t hold_reports)
+bool inj_session_request_buttons(inj_session_t *s, uint64_t mask, uint16_t hold_ms)
 {
     if (!request_slot_free(s)) {
         return false;
     }
     s->req_buttons = mask;
-    s->req_hold_reports = hold_reports;
+    s->req_hold_ms = hold_ms;
     s->req_pending = INJ_SESSION_REQ_BUTTONS;
     return true;
 }
@@ -665,7 +665,7 @@ bool inj_session_fill_tx(inj_session_t *s, uint8_t slot[INJ_FRAME_SIZE])
                 st.endpoint_number = header.endpoint_number;
                 st.report_id = header.report_id;
                 st.buttons = s->req_buttons;
-                st.hold_reports = s->req_hold_reports;
+                st.hold_ms = s->req_hold_ms;
                 (void)inj_build_button_state(slot, next_frame_seq(s), &st);
                 s->command_sequence = header.command_sequence;
                 s->requests_sent++;

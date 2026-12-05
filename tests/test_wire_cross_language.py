@@ -667,7 +667,7 @@ _RELATIVE_VALUES = {
     "y": 301,
     "wheel": -7,
     "pan": 9,
-    "hold_reports": 0x0102,
+    "hold_ms": 0x0102,
 }
 _MAP_ENTRY_VALUES = {
     "descriptor_generation": 0x2468,
@@ -692,7 +692,7 @@ _ABSOLUTE_VALUES = {
     "lease_generation": 0x3210,
     "map_generation": 0x7654,
     "command_sequence": 0xBA98,
-    "hold_reports": 0x0FED,
+    "hold_ms": 0x0FED,
     "interface_number": 0x02,
     "endpoint_number": 0x03,
     "report_id": 0x01,

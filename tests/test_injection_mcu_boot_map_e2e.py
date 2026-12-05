@@ -161,7 +161,7 @@ def test_firmware_relative_command_mutates_a_live_report_additively() -> None:
             y=FW_INJECT_Y,
             wheel=0,
             pan=0,
-            hold_reports=0,
+            hold_ms=0,
         )
         await send_rx(ctx, plane, INJ_TYPE_RELATIVE, rel.to_bytes(), sequence=0x40)
 
@@ -201,7 +201,7 @@ def test_firmware_relative_command_moves_a_still_device_right_after_the_commit()
             y=FW_INJECT_Y,
             wheel=0,
             pan=0,
-            hold_reports=0,
+            hold_ms=0,
         )
         await send_rx(ctx, plane, INJ_TYPE_RELATIVE, rel.to_bytes(), sequence=0x40)
 

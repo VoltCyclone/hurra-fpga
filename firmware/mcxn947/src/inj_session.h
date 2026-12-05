@@ -177,7 +177,7 @@ typedef struct {
     int16_t req_pan;
     uint64_t req_buttons;
     uint64_t req_button_mask;
-    uint16_t req_hold_reports;
+    uint16_t req_hold_ms;
     int16_t req_abs_values[INJ_SESSION_PAD_CHANNELS];  // in the fields' logical units
     uint8_t req_abs_mask;
     uint8_t req_pending;  // INJ_SESSION_REQ_*
@@ -290,15 +290,15 @@ bool inj_session_fill_tx(inj_session_t *s, uint8_t slot[INJ_FRAME_SIZE]);
 bool inj_session_request_relative(inj_session_t *s, int16_t x, int16_t y,
                                   int16_t wheel, int16_t pan);
 
-// Queue the injected button mask (BUTTON_STATE). `hold_reports` is 0 for a
+// Queue the injected button mask (BUTTON_STATE). `hold_ms` is 0 for a
 // plain state change and non-zero for a click's press half -- it is the only
-// self-timing field on this link, because engine.button_hold_reports is the
-// ONLY hold_reports the gateware wires (RELATIVE's is defined in the contract
+// self-timing field on this link, because engine.button_hold_ms is the
+// ONLY hold_ms the gateware wires (RELATIVE's is defined in the contract
 // and connected to nothing, so one RELATIVE affects exactly one report).
 //
 // A mask of 0 is a real command, not an empty one: it is how a held button is
 // released. Unlike the RELATIVE path, this is never dropped as a no-op.
-bool inj_session_request_buttons(inj_session_t *s, uint64_t mask, uint16_t hold_reports);
+bool inj_session_request_buttons(inj_session_t *s, uint64_t mask, uint16_t hold_ms);
 
 // Queue which of the REAL device's buttons are suppressed on the way to the PC
 // (PHYSICAL_MASK). Buttons only -- the contract has no motion mask, which is

@@ -156,7 +156,7 @@ and works on a stationary mouse too. A leading `.` stands for `km.`.
 | `km.move(dx,dy)`, `km.move(dx,dy,n)` | Adds `dx` and `dy` counts, at most 64 per axis per report, in at least `n` steps (up to 512) if given. Bezier control points after `n` are accepted and ignored. |
 | `km.left(s)`, and `right`, `middle`, `side1`, `side2` | `1` presses and `0` releases. `2` also releases, without sending a report of its own. With no argument, answers the injected state in `makcu` mode. |
 | `km.click(b)`, `km.click(b,n)` | Clicks button `b` once, or `n` times. Buttons are 1 left, 2 right, 3 middle, 4 side1, 5 side2. |
-| `km.click(b,1,ms)` | Holds `b` for `ms` milliseconds, counted at 8 reports per millisecond. The conversion assumes an 8 kHz mouse; on a 1 kHz mouse the hold lasts eight times longer than asked. A count above 1 with a hold answers `noclock`. |
+| `km.click(b,1,ms)` | Holds `b` for `ms` milliseconds of wall time, up to 65535. The FPGA counts the hold from the host's frame ticks, so it releases on time at any report rate, including on a mouse that sends nothing while idle. A count above 1 with a hold answers `noclock`. |
 | `km.wheel(n)` | Scrolls `n` notches, one per report. |
 | `km.pan(n)`, `km.tilt(n)` | Scrolls horizontally, one notch per report. |
 | `km.lock_ml(s)`, and `lock_mr`, `lock_mm`, `lock_ms1`, `lock_ms2` | `1` hides that real button from the PC. `0` passes it again. |

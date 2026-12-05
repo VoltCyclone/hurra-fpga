@@ -1015,7 +1015,7 @@ def test_stationary_report_remains_single_pending_item_across_sofs() -> None:
     simulation.run()
 
 
-def test_click_release_waits_for_external_accepted_report_count() -> None:
+def test_click_release_waits_for_the_millisecond_count() -> None:
     entry = map_entry(
         bit_offset=0,
         bit_width=1,
@@ -1032,13 +1032,13 @@ def test_click_release_waits_for_external_accepted_report_count() -> None:
 
     async def bench(ctx) -> None:
         await commit_map(ctx, harness.map_store, [entry])
-        ctx.set(engine.accepted_report_count, 10)
+        ctx.set(engine.millisecond_count, 10)
         ctx.set(engine.button_valid, 1)
         ctx.set(engine.button_interface, 0)
         ctx.set(engine.button_endpoint, 1)
         ctx.set(engine.button_report_id, 0)
         ctx.set(engine.button_buttons, 1)
-        ctx.set(engine.button_hold_reports, 2)
+        ctx.set(engine.button_hold_ms, 2)
         ctx.set(engine.button_command_sequence, 0x63)
 
         await push_report(ctx, engine, bytes([0]))
@@ -1048,14 +1048,14 @@ def test_click_release_waits_for_external_accepted_report_count() -> None:
         assert acknowledgements == {"button"}
         assert ctx.get(engine.injected_buttons) == 1
 
-        ctx.set(engine.accepted_report_count, 11)
+        ctx.set(engine.millisecond_count, 11)
         await pulse_sof(ctx, engine)
         for _ in range(8):
             await ctx.tick("usb")
             assert not ctx.get(engine.output_valid)
         assert ctx.get(engine.injected_buttons) == 1
 
-        ctx.set(engine.accepted_report_count, 12)
+        ctx.set(engine.millisecond_count, 12)
         await pulse_sof(ctx, engine)
         await wait_for_output(ctx, engine)
         assert ctx.get(engine.injected_buttons) == 1
@@ -1585,26 +1585,26 @@ def test_click_release_count_wraps_from_u32_max_to_zero() -> None:
 
     async def bench(ctx) -> None:
         await commit_map(ctx, harness.map_store, [entry])
-        ctx.set(engine.accepted_report_count, 0xFFFF_FFFE)
+        ctx.set(engine.millisecond_count, 0xFFFF_FFFE)
         ctx.set(engine.button_valid, 1)
         ctx.set(engine.button_interface, 0)
         ctx.set(engine.button_endpoint, 1)
         ctx.set(engine.button_report_id, 0)
         ctx.set(engine.button_buttons, 1)
-        ctx.set(engine.button_hold_reports, 2)
+        ctx.set(engine.button_hold_ms, 2)
 
         await push_report(ctx, engine, bytes([0]))
         pressed, _ = await drain_report(ctx, engine, 1)
         ctx.set(engine.button_valid, 0)
         assert pressed == bytes([1])
 
-        ctx.set(engine.accepted_report_count, 0xFFFF_FFFF)
+        ctx.set(engine.millisecond_count, 0xFFFF_FFFF)
         await pulse_sof(ctx, engine)
         for _ in range(8):
             await ctx.tick("usb")
             assert not ctx.get(engine.output_valid)
 
-        ctx.set(engine.accepted_report_count, 0)
+        ctx.set(engine.millisecond_count, 0)
         await pulse_sof(ctx, engine)
         released, _ = await drain_report(ctx, engine, 1)
         assert released == bytes([0])
@@ -2057,7 +2057,7 @@ def test_button_command_presses_on_a_still_device_before_any_native_report() -> 
         ctx.set(engine.button_endpoint, 1)
         ctx.set(engine.button_report_id, 0)
         ctx.set(engine.button_buttons, 0b101)
-        ctx.set(engine.button_hold_reports, 0)
+        ctx.set(engine.button_hold_ms, 0)
         ctx.set(engine.button_command_sequence, 0x52)
 
         await pulse_sof(ctx, engine)
@@ -2165,7 +2165,7 @@ def _set_button_state(ctx, engine, mask: int, *, sequence: int) -> None:
     ctx.set(engine.button_endpoint, 1)
     ctx.set(engine.button_report_id, 0)
     ctx.set(engine.button_buttons, mask)
-    ctx.set(engine.button_hold_reports, 0)
+    ctx.set(engine.button_hold_ms, 0)
     ctx.set(engine.button_command_sequence, sequence)
 
 
@@ -2254,7 +2254,7 @@ def test_timed_click_release_restores_the_buttons_held_before_it() -> None:
 
     async def bench(ctx) -> None:
         await commit_map(ctx, harness.map_store, _buttons_x_entries())
-        ctx.set(engine.accepted_report_count, 10)
+        ctx.set(engine.millisecond_count, 10)
 
         _set_button_state(ctx, engine, 0b01, sequence=0x71)
         await pulse_sof(ctx, engine)
@@ -2264,7 +2264,7 @@ def test_timed_click_release_restores_the_buttons_held_before_it() -> None:
         assert held == bytes([0b01, 0x00])
 
         _set_button_state(ctx, engine, 0b11, sequence=0x72)
-        ctx.set(engine.button_hold_reports, 2)
+        ctx.set(engine.button_hold_ms, 2)
         await pulse_sof(ctx, engine)
         await wait_for_output(ctx, engine)
         clicked, acknowledgements = await drain_report(ctx, engine, 2)
@@ -2272,7 +2272,7 @@ def test_timed_click_release_restores_the_buttons_held_before_it() -> None:
         assert clicked == bytes([0b11, 0x00])
         assert acknowledgements == {"button"}
 
-        ctx.set(engine.accepted_report_count, 12)
+        ctx.set(engine.millisecond_count, 12)
         await pulse_sof(ctx, engine)
         await wait_for_output(ctx, engine)
         released, acknowledgements = await drain_report(ctx, engine, 2)
@@ -2301,10 +2301,10 @@ def test_overlapping_timed_clicks_release_to_the_pre_click_baseline() -> None:
 
     async def bench(ctx) -> None:
         await commit_map(ctx, harness.map_store, _buttons_x_entries())
-        ctx.set(engine.accepted_report_count, 10)
+        ctx.set(engine.millisecond_count, 10)
 
         _set_button_state(ctx, engine, 0b01, sequence=0x81)
-        ctx.set(engine.button_hold_reports, 50)
+        ctx.set(engine.button_hold_ms, 50)
         await pulse_sof(ctx, engine)
         await wait_for_output(ctx, engine)
         first, _ = await drain_report(ctx, engine, 2)
@@ -2312,14 +2312,14 @@ def test_overlapping_timed_clicks_release_to_the_pre_click_baseline() -> None:
         assert first == bytes([0b01, 0x00])
 
         _set_button_state(ctx, engine, 0b10, sequence=0x82)
-        ctx.set(engine.button_hold_reports, 2)
+        ctx.set(engine.button_hold_ms, 2)
         await pulse_sof(ctx, engine)
         await wait_for_output(ctx, engine)
         second, _ = await drain_report(ctx, engine, 2)
         ctx.set(engine.button_valid, 0)
         assert second == bytes([0b10, 0x00])
 
-        ctx.set(engine.accepted_report_count, 12)
+        ctx.set(engine.millisecond_count, 12)
         await pulse_sof(ctx, engine)
         await wait_for_output(ctx, engine)
         released, acknowledgements = await drain_report(ctx, engine, 2)

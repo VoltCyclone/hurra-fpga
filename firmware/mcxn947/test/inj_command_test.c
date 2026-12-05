@@ -153,7 +153,7 @@ static void test_button_and_mask_frames_round_trip(void)
     buttons.endpoint_number = 2u;
     buttons.report_id = 0u;
     buttons.buttons = 0x0000000000000005u;  // left + middle
-    buttons.hold_reports = 400u;
+    buttons.hold_ms = 400u;
 
     assert(inj_build_button_state(slot, 4u, &buttons) == SPI_FRAME_OK);
     assert(spi_frame_unpack(slot, &type, NULL, &payload, &length) == SPI_FRAME_OK);
@@ -161,7 +161,7 @@ static void test_button_and_mask_frames_round_trip(void)
     assert(length == INJ_FRAME_PAYLOAD_SIZE);
     assert(memcmp(payload, &buttons, sizeof(buttons)) == 0);
     assert(payload[INJ_BUTTON_STATE_BUTTONS_OFFSET] == 0x05u);
-    assert(payload[INJ_BUTTON_STATE_HOLD_REPORTS_OFFSET] == (400u & 0xffu));
+    assert(payload[INJ_BUTTON_STATE_HOLD_MS_OFFSET] == (400u & 0xffu));
 
     inj_physical_mask_payload_t mask;
     memset(&mask, 0, sizeof(mask));
@@ -190,7 +190,7 @@ static void test_absolute_round_trips_with_fields_at_offsets(void)
     abs.lease_generation = 1u;
     abs.map_generation = 1u;
     abs.command_sequence = 0x2211u;
-    abs.hold_reports = 0u;
+    abs.hold_ms = 0u;
     abs.interface_number = 3u;
     abs.endpoint_number = 4u;
     abs.report_id = 1u;

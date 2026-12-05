@@ -371,14 +371,14 @@ static bool km_relative(void *ctx, int16_t dx, int16_t dy, int16_t wheel, int16_
     return link_inject_request_relative(dx, dy, wheel, pan);
 }
 
-static bool km_buttons(void *ctx, uint32_t mask, uint32_t hold_reports)
+static bool km_buttons(void *ctx, uint32_t mask, uint32_t hold_ms)
 {
     (void)ctx;
-    // hold_reports is a u16 on the wire. kmcmd derives it from a click's
+    // hold_ms is a u16 on the wire. kmcmd derives it from a click's
     // requested hold in milliseconds x the declared report rate, so a long
     // enough hold can exceed it; clamp rather than wrap, because a wrapped hold
     // would release the button almost immediately and look like a dropped click.
-    const uint32_t hold = (hold_reports > 0xffffu) ? 0xffffu : hold_reports;
+    const uint32_t hold = (hold_ms > 0xffffu) ? 0xffffu : hold_ms;
     return link_inject_request_buttons((uint64_t)mask, (uint16_t)hold);
 }
 
@@ -452,13 +452,6 @@ void usb_console_init(void)
 {
     console_init(&s_console_ops);
     kmcmd_init(&s_kmcmd_ops);
-    // The injection plane is designed around the High Speed 8 kHz microframe
-    // rate, and this is the only place that figure is declared to kmcmd -- it
-    // has no clock, so it cannot measure it. It is used solely to turn a
-    // click's requested hold in milliseconds into BUTTON_STATE.hold_reports.
-    // A Full Speed link would be 1.
-    kmcmd_set_reports_per_ms(8u);
-
     usb_console_hardware_init();
 
     NVIC_SetPriority(USB1_HS_IRQn, USB_CONSOLE_IRQ_PRIORITY);
