@@ -222,6 +222,18 @@ typedef struct {
     uint32_t commit_timeouts;
     // ABSOLUTE frames emitted by the hold timer (not counted in requests_sent).
     uint32_t absolute_releases;
+
+    // What the PC is being sent, read back from the layout's REPORT_FRAGMENT
+    // telemetry (the FPGA taps the forwarded report, after injection and
+    // PHYSICAL_MASK). Written in the ISR, read through link.c's masked
+    // wrapper. obs_buttons bit n is button n+1; obs_sum_x/y are running
+    // totals of the forwarded X/Y and wrap freely. Only fields inside the
+    // first fragment (17 bytes) are read, which is every mouse report this
+    // firmware's layouts accept in practice.
+    uint32_t obs_buttons;
+    int32_t obs_sum_x;
+    int32_t obs_sum_y;
+    uint32_t obs_reports;
 } inj_session_t;
 
 #define INJ_SESSION_REJECT_LIMIT 3u
@@ -243,6 +255,10 @@ void inj_session_set_link(inj_session_t *s, bool up);
 
 // Feed one observed FPGA->MCU telemetry frame. Non-matching phases ignore it.
 void inj_session_observe_report(inj_session_t *s, const inj_report_fragment_payload_t *frag);
+// The latest forwarded-report observation. False until a report of the
+// adopted mouse layout has been seen this generation.
+bool inj_session_observation(const inj_session_t *s, uint32_t *buttons, int32_t *sum_x,
+                             int32_t *sum_y);
 void inj_session_observe_map_status(inj_session_t *s, const inj_map_status_payload_t *status);
 
 // One DESCRIPTOR_FRAGMENT was retired (ISR context) into descriptor-set slot

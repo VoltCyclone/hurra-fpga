@@ -1368,9 +1368,52 @@ static void test_device_class_follows_the_verdict(void)
     assert(inj_session_device_class(&m) == INJ_DEVICE_CLASS_MOUSE);
 }
 
+// The forwarded reports are read back as the PC sees them -- buttons and X/Y
+// running totals -- in every phase once a layout is adopted, for kmcmd's
+// button ownership and pointer estimate.
+static void test_forwarded_reports_are_observed(void)
+{
+    inj_session_t s;
+    inj_session_init(&s);
+    inj_session_set_link(&s, true);
+    uint32_t buttons = 0u;
+    int32_t x = 0;
+    int32_t y = 0;
+    inj_report_fragment_payload_t frag = boot_fragment();
+    frag.data[0] = 0x05u;
+    frag.data[1] = 3u;
+    frag.data[2] = (uint8_t)-2;
+    inj_session_observe_report(&s, &frag);
+    assert(!inj_session_observation(&s, &buttons, &x, &y));  // no layout yet
+
+    offer_boot_mouse(&s);
+    inj_session_observe_report(&s, &frag);
+    assert(inj_session_observation(&s, &buttons, &x, &y));
+    assert(buttons == 0x05u && x == 3 && y == -2);
+
+    run_upload(&s);
+    inj_map_status_payload_t ok = commit_status(1u, INJ_MAP_STATUS_STATUS_COMMIT_ACCEPTED);
+    inj_session_observe_map_status(&s, &ok);
+    assert(inj_session_phase(&s) == INJ_PHASE_INJECTING);
+    frag.data[0] = 0x00u;
+    frag.data[1] = (uint8_t)-10;
+    frag.data[2] = 0u;
+    inj_session_observe_report(&s, &frag);
+    assert(inj_session_observation(&s, &buttons, &x, &y));
+    assert(buttons == 0u && x == -7 && y == -2);
+
+    // Another generation's report is not this layout's.
+    frag.descriptor_generation = 9u;
+    frag.data[0] = 0x01u;
+    inj_session_observe_report(&s, &frag);
+    assert(inj_session_observation(&s, &buttons, &x, &y));
+    assert(buttons == 0u);
+}
+
 int main(void)
 {
     test_full_lifecycle();
+    test_forwarded_reports_are_observed();
     test_rejection_retries_with_new_generation();
     test_repeated_rejection_backs_off_and_records_the_error();
     test_a_late_rejection_for_an_older_upload_is_ignored();

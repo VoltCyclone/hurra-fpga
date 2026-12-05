@@ -1678,6 +1678,19 @@ bool link_inject_absolute_hold_active(void)
     return pending;
 }
 
+bool link_inject_observe(uint32_t *buttons, int32_t *sum_x, int32_t *sum_y)
+{
+    // Three words the ISR writes together: read them under the mask so a
+    // report landing mid-read cannot pair one report's X with another's Y.
+    if (!s_ready) {
+        return false;
+    }
+    const uint32_t was_enabled = link_retire_irq_mask();
+    const bool valid = inj_session_observation(&s_inj, buttons, sum_x, sum_y);
+    link_retire_irq_restore(was_enabled);
+    return valid;
+}
+
 uint8_t link_inject_device_class(void)
 {
     // One aligned read of ISR-owned state, like link_inject_ready(): a stale
