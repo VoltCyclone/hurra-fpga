@@ -112,7 +112,8 @@ turnaround timing holds.
 ## Injection
 
 The FRDM-MCXN947 firmware compiles a field map from the device's report descriptors and
-uploads it to the Cynthion. Console commands then become injection requests. With no MCU
+uploads it to the Cynthion. Commands on its MAKCU-compatible port then become injection
+requests. With no MCU
 attached no map is ever active and every report passes through unmodified.
 
 ### Firmware
@@ -131,63 +132,92 @@ another. J17 also
 carries a diagnostic UART at 115200 8N1. `firmware/ch32h417/` holds firmware for the earlier
 controller, a WCH CH32H417, on the same link contract.
 
-### Console
+### USB ports
 
-The console is USB CDC on the J11 Type-C connector (J17 is the probe), and it enumerates as
-`hurra-adapter` (VID:PID 1209:0001). It echoes input and prompts with `hurra> `. `help` lists
-the built-in commands, and `stats` prints link counters with the `km_*` tallies.
+The J11 Type-C connector (J17 is the probe) enumerates as `hurra-adapter` (VID:PID 1209:0001)
+with two CDC serial ports:
 
-`km.*` and `pad.*` input is off at every boot, so those lines get `unknown command; try help`.
-Turn it on with `kmmode makcu` or `kmmode kmbox`:
-
-| Mode | Accepted command | Refused command |
+| Interface | Name | Speaks |
 |---|---|---|
-| `makcu` | `km.move(10,0)`, then `>>>` on the next line | `km.moveto(!noabsolute)`, then `>>>` |
-| `kmbox` | no reply | `km.moveto(!noabsolute)` |
+| 0 | `hurra-adapter km port` | the MAKCU V4 protocol, from power-up |
+| 2 | `hurra-adapter console` | the debug console |
 
-The `hurra> ` prompt follows every line in both modes. Replies use the command's namespace,
-`km.` or `pad.`. In `makcu` mode acknowledgements are on at boot; `km.echo(0)` silences them and
-`km.echo(1)` restores them. Refusals always print. A reply, or silence in `kmbox` mode, means
-the MCU accepted the command. Nothing on the link reports whether the PC saw the result.
+Point MAKCU client software at the km port. It needs no setup command: a MAKCU client never
+sends one. The debug console is a separate port, so it stays usable while a client is
+connected, and nothing it prints can reach the client's byte stream. The baud rate is
+virtual on USB. `km.baud()` and the `0xA4`/`0xA5` frames read back and set the rate a
+client asked for, and the port ignores it.
+
+### Debug console
+
+The console echoes input and prompts with `hurra> `. `help` lists the commands. `stats`
+prints link counters and the `km_*` tallies. `km_last` names the reason for the last `ERR`
+on the km port. `kmmode makcu|kmbox|off` switches the km port's protocol. `makcu` is the
+default; `kmbox` drops the prompt and echo; `off` ignores the port. `km.*` lines typed here
+are not commands.
+
+### MAKCU protocol
+
+The km port follows the official MAKCU V4 API (makcu.com/api, V4.122) in both its text
+commands and its `DE AD` binary frames:
+
+| Text | Reply bytes |
+|---|---|
+| a query, such as `km.left()` | `<result>\r\n>>> ` |
+| a setter, such as `km.move(10,0)` | nothing; with `km.echo(1)`, the line and `\r\n>>> ` |
+| an error, or a command the hardware lacks | `ERR\r\n>>> ` |
+| `km.version()` | `km.MAKCU\r\n>>> `, never echoed |
+
+Echo is off at boot. The `km.` prefix is optional, and a leading `.` also works. Blanks, junk
+after the closing `)` (such as the py-lib's `#id` tags), a missing `)` and decimal arguments
+are tolerated. Binary frames are `DE AD`, a little-endian u16 length, the opcode, and the
+payload. An accepted setter answers nothing, and a refused frame answers `DE AD 01 00 <op> FF`.
+A frame may arrive between text lines or in the middle of one.
 
 The MCU uploads the map after the device's first report, so move the mouse or press something
-on the pad once after plugging it in, and again after any link drop. Until then, and with
-nothing attached, motion and button commands answer `notready`. Once the descriptors are
-compiled, `km.*` on a gamepad answers `nomouse` and `pad.*` on a mouse answers `nopad`, whether
-or not the device has reported yet. A keyboard, or any device with neither layout, answers
-`nomouse` to `km.*` and `nopad` to `pad.*`. `km.version()`, `km.echo()` and the no-argument getters
-answer in any state. `busy` means the one-deep command slot was full, so retry. `badargs`,
-`badstate`, `nobutton` and `unknown` point at the command itself.
+on the pad once after plugging it in, and again after any link drop. Until then, motion and
+button commands answer `ERR` (`km_last=notready`). `km.*` on a gamepad answers `ERR`
+(`nomouse`), and so does `pad.*` on a mouse (`nopad`).
 
 ### Mouse commands
 
 A mouse qualifies when its report descriptor has a Generic Desktop Mouse collection with
 relative X and Y in one report, each able to hold ±127. Motion adds to what the mouse reports
-and works on a stationary mouse too. A leading `.` stands for `km.`.
+and works on a stationary mouse too.
 
-| Command | Effect |
+| Command (binary opcode) | Effect |
 |---|---|
-| `km.move(dx,dy)`, `km.move(dx,dy,n)` | Adds `dx` and `dy` counts, at most 64 per axis per report, in at least `n` steps (up to 512) if given. Bezier control points after `n` are accepted and ignored. |
-| `km.left(s)`, and `right`, `middle`, `side1`, `side2` | `1` presses and `0` releases. `2` also releases, without sending a report of its own. With no argument, answers the injected state in `makcu` mode. |
-| `km.click(b)`, `km.click(b,n)` | Clicks button `b` once, or `n` times. Buttons are 1 left, 2 right, 3 middle, 4 side1, 5 side2. |
-| `km.click(b,1,ms)` | Holds `b` for `ms` milliseconds of wall time, up to 65535. The FPGA counts the hold from the host's frame ticks, so it releases on time at any report rate, including on a mouse that sends nothing while idle. A count above 1 with a hold answers `noclock`. |
-| `km.wheel(n)` | Scrolls `n` notches, one per report. |
-| `km.pan(n)`, `km.tilt(n)` | Scrolls horizontally, one notch per report. |
-| `km.lock_ml(s)`, and `lock_mr`, `lock_mm`, `lock_ms1`, `lock_ms2` | `1` hides that real button from the PC. `0` passes it again. |
-| `km.version()` | Answers `km.version(hurra-mcxn947 kmcmd 1)`. |
+| `km.move(x,y)`, `km.move_now(x,y)` (`0x18`, `0x67`) | Adds `x`,`y` (-32768..32767), at most 64 per axis per report. A third argument is a minimum step count; later Bezier arguments are ignored. |
+| `km.wheel(n)` (`0x19`), `km.pan(n)` | Scrolls `n` notches, one per report. `pan` is this device's addition. |
+| `km.left(s)`, `right`, `middle`, `side1`/`ms1`, `side2`/`ms2` (`0x11`..`0x15`) | `1` presses, `0` releases, and `2` releases without a report. The text query answers `0` none, `1` physical, `2` injected, `3` both. The binary GET answers the injected state only. |
+| `km.click(b[,count[,hold]])` (`0x61`) | Button 1..5, count 1..255, hold 1..5000 ms, or random 35..75 ms when omitted (`0` in binary). The gap between clicks equals the hold. |
+| `km.left_mask(s)`..`side2_mask`, `km.lock_ml(s)`..`lock_ms2` (`0x1A`..`0x1E`, `0x60` targets 0..4) | `1` hides that real button from the PC. The query answers `1` if it is hidden. |
+| `km.moveto(x,y)`, `km.getpos()`, `km.screen([w,h])`, `km.silent(x,y)` (`0x62`..`0x65`) | Use a pointer estimate built from every report the PC accepted, clamped to the screen size (default 1920x1080). `screen(w,h)` centres the estimate. `silent` moves there, clicks left, and moves back. |
+| `km.moving()` (`0x66`) | Answers `1` while motion is still queued. |
+| `km.buttons(mode[,period])` | `1`/`2` streams `km.` + mask byte + `\r\n` when a physical button changes; `3` streams the bare mask byte; `0` stops. |
+| `km.stream(mouse[,en])` (`0x52` kind 1, `0x10`) | Binary `DE AD 03 00 53 01 <id> <state>` events for physical button changes. |
+| `km.autorelease([ms])` (`0x6E`), `km.heartbeat()` (`0x6F`) | Releases injected buttons after `ms` (0..60000, 0 = off) without a command. |
+| `km.echo([0/1])`, `km.baud([rate])` (`0xA4`/`0xA5`), `km.api_version()` (`0x70`, answers 1), `0x02` DEVICE, `0x04` FIRMWARE_VERSION (this firmware's build, 1), `0x56` INJECT_SNAPSHOT | As the MAKCU spec describes. |
 
-Injection adds to the mouse's own motion and has no motion mask, so absolute moves and axis
-locks are refused. Button locks work. The Cynthion clones keyboards but cannot type on them.
+The MCU sees the physical mouse only through the FPGA's copy of each forwarded report. That
+copy comes after injection and masking, so a physical button is visible only while it is
+neither injected nor hidden. The copy is best effort, and a dropped report can shift the
+pointer estimate.
 
-| Refusal | Commands |
-|---|---|
-| `noabsolute` | `moveto`, `silent` |
-| `nopos` | `getpos`, `screen` |
-| `noaxismask` | `lock_mx`, `lock_my`, `lock_mw`, `lock_mx+`, `lock_mx-`, `lock_my+`, `lock_my-`, `lock_mw+`, `lock_mw-` |
-| `nocatch` | `catch_ml`, `catch_mr`, `catch_mm`, `catch_ms1`, `catch_ms2` |
-| `nokeyboard` | `press`, `down`, `up`, `string`, `isdown`, `disable`, `mask`, `remap`, `keyboard`, `init` |
-| `nostream` | `buttons`, `axis`, `mouse`, `mo` |
-| `nodevice` | `baud`, `bypass`, `turbo`, `remap_button`, `remap_axis`, `invert_x`, `invert_y`, `swap_xy`, `led`, `serial`, `log`, `hs`, `release`, `reboot`, `fault`, `device`, `info`, `help` |
+The hardware has no motion mask, no keyboard or controller injection, no interpolation, and
+no raw-XY receipts. Those commands answer `ERR` in text and `FF` in binary, as the spec says
+a device without the capability answers:
+
+- Keyboard: `down`, `up`, `init`, `press`, `string`, `isdown`, `multidown`, `multiup`,
+  `multipress`, `mask`, `remap`, `keys` (`0x20`..`0x2B`)
+- Controller: `controller*`, `stream(keyboard|controller)` (`0x40`, `0x41`, `0x51`, `0x54`,
+  `0x71`..`0x75`)
+- Axis locks: `move_mask`, `wheel_mask`, `lock_mx`/`my`/`mw` and their `+`/`-` forms set to
+  `1` (`0x16`, `0x17`, `0x60` targets 5..13). Setting one to `0` is accepted, and reading
+  one answers `0`.
+- `0x1F` INTERPOLATE accepts and reads back only `0`
+- `km.device()`, `km.serial()`, `km.info()`, `km.help()`, `km.catch_*`, `km.flick` (`0x68`),
+  `km.turbo`, raw XY (`0x69`, `0x6A`, `0x6C`), and CONNECT (`0x09`, payload undocumented)
 
 ### Gamepad commands
 
@@ -197,7 +227,7 @@ the field to the value given, where mouse commands add to it.
 
 | Command | Effect |
 |---|---|
-| `pad.lx(v)`, `pad.ly(v)`, `pad.rx(v)`, `pad.ry(v)` | Holds a left or right stick axis at `v`. With no argument, answers the held value in `makcu` mode. |
+| `pad.lx(v)`, `pad.ly(v)`, `pad.rx(v)`, `pad.ry(v)` | Holds a left or right stick axis at `v`. With no argument, answers the held value. |
 | `pad.lt(v)`, `pad.rt(v)` | Holds the left or right trigger at `v`. With no argument, answers as above. |
 | `pad.hat(d)` | Holds the hat at `d`, `0`..`7` clockwise from up, or `8` for centred. |
 | `pad.btn(n,s)` | Presses (`1`) or releases (`0`) button `n`, 1..32. |
@@ -209,8 +239,9 @@ minimum and 32767 its maximum, so 0 centres a stick. Channels map to HID usages 
 `lx` X, `ly` Y, `rx` Z, `ry` Rz, `lt` Rx, `rt` Ry. On a report without Rx and Ry, Accelerator
 becomes `lt` and Brake becomes `rt`. A channel the pad does not have is dropped.
 
-A pad command takes effect on the pad's next report. The MCU acknowledges it at once, and a pad
-that is not reporting shows nothing on the PC until it reports again.
+`pad.*` is this device's own namespace. A real MAKCU answers `ERR` to it, and no MAKCU command
+starts with `pad.`. A pad command takes effect on the pad's next report. The MCU accepts it at
+once, and a pad that is not reporting shows nothing on the PC until it reports again.
 
 ## LEDs
 
