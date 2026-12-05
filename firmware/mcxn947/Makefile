@@ -370,6 +370,9 @@ CORE1_OBJECTS := \
 # depend on it, so changing DEMO rebuilds both cores instead of silently
 # reusing objects from the other configuration. Host tests intentionally do
 # not depend on this stamp and continue to compile production behavior.
+# This is the first rule in the file, so without the explicit default goal a
+# bare `make` built one object and stopped.
+.DEFAULT_GOAL := all
 $(CORE0_OBJECTS) $(CORE1_OBJECTS): $(DEMO_CONFIG_STAMP)
 
 .PHONY: all check check-copies clean flash flash-core0-only flash-merged \

@@ -700,7 +700,12 @@ class InjectionMapStore(Elaboratable):
                         pending_error_entry_index.eq(validation_index),
                     ]
                     m.next = "REJECT"
-                with m.Elif(validation_entry_q.endpoint_number == 0):
+                # 1..15 name an endpoint. The engine keeps four bits, so a larger
+                # number would alias a real endpoint rather than match nothing.
+                with m.Elif(
+                    (validation_entry_q.endpoint_number == 0)
+                    | (validation_entry_q.endpoint_number[4:] != 0)
+                ):
                     m.d.usb += [
                         pending_error.eq(MapError.ENDPOINT),
                         pending_error_entry_index.eq(validation_index),

@@ -63,7 +63,11 @@ static int32_t s_step_cap;
 // Pending click. `s_click_release_pending` is the second half of a click whose
 // release this module drives itself; a click given an explicit hold instead
 // leaves the release to the engine's hold_reports and queues no second half.
+// The release clears `s_click_release_mask`, the buttons that press put down,
+// not `s_click_mask`: a new km.click can replace the mask before the old
+// release has gone out.
 static uint32_t s_click_mask;
+static uint32_t s_click_release_mask;
 static uint32_t s_click_remaining;
 static uint32_t s_click_hold;
 static bool s_click_release_pending;
@@ -94,6 +98,21 @@ static bool is_digit(char c)
 static bool is_space(char c)
 {
     return c == ' ' || c == '\t';
+}
+
+// A budget that saturates still drains in the direction it was asked for; one
+// that wraps drains the other way. The floor is -INT32_MAX, not INT32_MIN, so
+// every budget can still be negated (kmcmd_pending_counts, abs32).
+static int32_t sat_add32(int32_t a, int32_t b)
+{
+    const int64_t sum = (int64_t)a + (int64_t)b;
+    if (sum > INT32_MAX) {
+        return INT32_MAX;
+    }
+    if (sum < -INT32_MAX) {
+        return -INT32_MAX;
+    }
+    return (int32_t)sum;
 }
 
 static int32_t abs32(int32_t v)
@@ -575,8 +594,8 @@ static void handle_move(reply_t *reply, const char *name, const int32_t *args, u
         return;
     }
 
-    s_pend_x += args[0];
-    s_pend_y += args[1];
+    s_pend_x = sat_add32(s_pend_x, args[0]);
+    s_pend_y = sat_add32(s_pend_y, args[1]);
 
     // MAKCU's optional segment count. Honoured as a MINIMUM number of steps:
     // it may subdivide further than the field bound requires but never
@@ -595,7 +614,11 @@ static void handle_move(reply_t *reply, const char *name, const int32_t *args, u
         if (abs32(args[1]) > widest) {
             widest = abs32(args[1]);
         }
-        const int32_t per_segment = (widest + segments - 1) / segments;
+        // Floor division: a step of at most widest / segments takes at least
+        // `segments` steps. Rounding up (65 over 64 segments gave a cap of 2)
+        // drained in fewer steps than were asked for. Below 1 the field bound
+        // stands, and a short move simply takes |widest| steps.
+        const int32_t per_segment = widest / segments;
         if (per_segment >= 1 && per_segment < cap) {
             cap = per_segment;
         }
@@ -623,9 +646,9 @@ static void handle_scroll(reply_t *reply, const char *name, const int32_t *args,
         return;
     }
     if (is_pan) {
-        s_pend_pan += args[0];
+        s_pend_pan = sat_add32(s_pend_pan, args[0]);
     } else {
-        s_pend_wheel += args[0];
+        s_pend_wheel = sat_add32(s_pend_wheel, args[0]);
     }
     note_accepted();
     emit_ack(reply, name, args, count);
@@ -751,10 +774,11 @@ static void handle_click(reply_t *reply, const char *name, const int32_t *args, 
         return;
     }
 
+    // A release still owed by the previous click stays queued and goes out
+    // first; dropping it left that button pressed on the host.
     s_click_mask = bit;
     s_click_remaining = repeats;
     s_click_hold = hold;
-    s_click_release_pending = false;
     note_accepted();
     emit_ack(reply, name, args, count);
 }
@@ -808,16 +832,36 @@ static void handle_lock_button(reply_t *reply, const char *name, uint32_t bit, c
 // edit back. A setter that changes nothing is acked without a frame, as an
 // unchanged km.left() is -- the FPGA's held state already equals the mirror.
 
-static bool send_absolute(reply_t *reply, const char *name, const int32_t *args, uint32_t count,
-                          uint8_t previous_mask, const int16_t previous_values[KMCMD_PAD_CHANNELS])
+// pad.hold leaves the mirror as it was: until the timer runs out the sink is
+// still holding every channel, and a setter in that window has to re-send all
+// of them (it cancels the timer). Once the sink has sent its own release the
+// mirror is cleared here, before any handler reads it.
+static void resolve_pad_hold(void)
 {
-    if (!s_abs_hold_pending && s_abs_mask == previous_mask &&
+    if (!s_abs_hold_pending) {
+        return;
+    }
+    if (s_ops.absolute_hold_active != NULL && s_ops.absolute_hold_active(s_ops.ctx)) {
+        return;
+    }
+    s_abs_mask = 0u;
+    s_abs_hold_pending = false;
+}
+
+static bool send_absolute(reply_t *reply, const char *name, const int32_t *args, uint32_t count,
+                          uint8_t previous_mask, const int16_t previous_values[KMCMD_PAD_CHANNELS],
+                          bool force)
+{
+    if (!force && !s_abs_hold_pending && s_abs_mask == previous_mask &&
         memcmp(s_abs_values, previous_values, sizeof(s_abs_values)) == 0) {
         note_accepted();
         emit_ack(reply, name, args, count);
         return true;
     }
-    if (s_ops.absolute == NULL || !s_ops.absolute(s_ops.ctx, s_abs_mask, s_abs_values)) {
+    // resolve_pad_hold() ran just before, so a pending hold here is one the
+    // sink reported as running; the sink checks it still is as it enqueues.
+    if (s_ops.absolute == NULL ||
+        !s_ops.absolute(s_ops.ctx, s_abs_mask, s_abs_values, s_abs_hold_pending)) {
         s_abs_mask = previous_mask;
         memcpy(s_abs_values, previous_values, sizeof(s_abs_values));
         s_dropped++;
@@ -835,6 +879,7 @@ static bool send_absolute(reply_t *reply, const char *name, const int32_t *args,
 static void handle_pad_axis(reply_t *reply, const char *name, uint32_t channel,
                             const int32_t *args, uint32_t count)
 {
+    resolve_pad_hold();
     if (count < 1u) {
         note_accepted();
         if (s_mode == KMCMD_MODE_MAKCU && !s_echo_off) {
@@ -857,7 +902,7 @@ static void handle_pad_axis(reply_t *reply, const char *name, uint32_t channel,
     memcpy(previous_values, s_abs_values, sizeof(previous_values));
     s_abs_mask |= (uint8_t)(1u << channel);
     s_abs_values[channel] = (int16_t)args[0];
-    (void)send_absolute(reply, name, args, count, previous_mask, previous_values);
+    (void)send_absolute(reply, name, args, count, previous_mask, previous_values, false);
 }
 
 // pad.hat(d): 0..7 are the eight directions clockwise from up; 8 is the null
@@ -865,6 +910,7 @@ static void handle_pad_axis(reply_t *reply, const char *name, uint32_t channel,
 // value unclamped and the device's hat has no meaning for it.
 static void handle_pad_hat(reply_t *reply, const char *name, const int32_t *args, uint32_t count)
 {
+    resolve_pad_hold();
     if (count < 1u) {
         note_accepted();
         if (s_mode == KMCMD_MODE_MAKCU && !s_echo_off) {
@@ -888,7 +934,7 @@ static void handle_pad_hat(reply_t *reply, const char *name, const int32_t *args
     memcpy(previous_values, s_abs_values, sizeof(previous_values));
     s_abs_mask |= (uint8_t)(1u << KMCMD_PAD_HAT);
     s_abs_values[KMCMD_PAD_HAT] = (int16_t)args[0];
-    (void)send_absolute(reply, name, args, count, previous_mask, previous_values);
+    (void)send_absolute(reply, name, args, count, previous_mask, previous_values, false);
 }
 
 // pad.btn(n, 0|1): button n (1..32) through the same BUTTON_STATE path as
@@ -941,6 +987,7 @@ static void handle_pad_btn(reply_t *reply, const char *name, const int32_t *args
 static void handle_pad_release(reply_t *reply, const char *name, const int32_t *args,
                                uint32_t count)
 {
+    resolve_pad_hold();
     const char *blocked = sink_blocked(s_ops.absolute != NULL, true);
     if (blocked != NULL) {
         emit_refusal(reply, name, blocked);
@@ -950,7 +997,10 @@ static void handle_pad_release(reply_t *reply, const char *name, const int32_t *
     int16_t previous_values[KMCMD_PAD_CHANNELS];
     memcpy(previous_values, s_abs_values, sizeof(previous_values));
     s_abs_mask = 0u;
-    (void)send_absolute(reply, name, args, count, previous_mask, previous_values);
+    // Always sent, even when the mirror already says released: the mirror is
+    // what we queued, not what the FPGA confirmed, and a release is the one
+    // command a host repeats to get out of a stuck state.
+    (void)send_absolute(reply, name, args, count, previous_mask, previous_values, true);
 }
 
 // pad.hold(ms): the sink releases every held channel after `ms`. Our mirror is
@@ -959,6 +1009,7 @@ static void handle_pad_release(reply_t *reply, const char *name, const int32_t *
 // would ack the next identical setter without a frame.
 static void handle_pad_hold(reply_t *reply, const char *name, const int32_t *args, uint32_t count)
 {
+    resolve_pad_hold();
     if (count < 1u || args[0] < 1) {
         emit_refusal(reply, name, "badargs");
         return;
@@ -973,7 +1024,12 @@ static void handle_pad_hold(reply_t *reply, const char *name, const int32_t *arg
         emit_refusal(reply, name, "busy");
         return;
     }
-    s_abs_mask = 0u;
+    // The mirror keeps the held vector while the timer runs; resolve_pad_hold()
+    // clears it once the sink has released. With no way to ask the sink, fall
+    // back to assuming the release at once.
+    if (s_ops.absolute_hold_active == NULL) {
+        s_abs_mask = 0u;
+    }
     s_abs_hold_pending = true;
     note_accepted();
     emit_ack(reply, name, args, count);
@@ -1093,7 +1149,7 @@ bool kmcmd_step(void)
             return false;
         }
         if (s_click_release_pending) {
-            const uint32_t mask = s_buttons & ~s_click_mask;
+            const uint32_t mask = s_buttons & ~s_click_release_mask;
             if (!s_ops.buttons(s_ops.ctx, mask, 0u)) {
                 s_dropped++;
                 return false;
@@ -1103,6 +1159,8 @@ bool kmcmd_step(void)
             s_click_release_pending = false;
             return true;
         }
+        const uint32_t before = s_buttons;
+        const uint32_t before_sent = s_buttons_sent;
         const uint32_t mask = s_buttons | s_click_mask;
         if (!s_ops.buttons(s_ops.ctx, mask, s_click_hold)) {
             s_dropped++;
@@ -1114,12 +1172,18 @@ bool kmcmd_step(void)
         // With an explicit hold the engine's hold_reports drives the release
         // (injection.py arms a click-release target from it), so queueing one
         // here would cut the press short. Without one we owe the release.
+        s_click_release_mask = s_click_mask;
         s_click_release_pending = (s_click_hold == 0u);
         if (s_click_hold != 0u) {
             // The engine restores the pre-click mask when the hold expires, so
-            // that is what the sink will be holding.
-            s_buttons &= ~s_click_mask;
-            s_buttons_sent = s_buttons;
+            // that is what the sink will be holding -- including the clicked
+            // button itself if it was already down. Clearing the bit instead
+            // left a held button pressed on the FPGA with a mirror that acked
+            // its release without sending one. The engine restores the mask
+            // it held (`s_buttons_sent`), which differs from `s_buttons` after
+            // a silent release, so the two mirrors are restored separately.
+            s_buttons = before;
+            s_buttons_sent = before_sent;
         }
         return true;
     }
@@ -1195,6 +1259,7 @@ void kmcmd_set_link(bool up)
     s_pend_wheel = 0;
     s_pend_pan = 0;
     s_click_mask = 0u;
+    s_click_release_mask = 0u;
     s_click_remaining = 0u;
     s_click_hold = 0u;
     s_click_release_pending = false;
@@ -1241,6 +1306,7 @@ void kmcmd_init(const kmcmd_ops_t *ops)
     s_pend_pan = 0;
     s_step_cap = KMCMD_STEP_MAX;
     s_click_mask = 0u;
+    s_click_release_mask = 0u;
     s_click_remaining = 0u;
     s_click_hold = 0u;
     s_click_release_pending = false;

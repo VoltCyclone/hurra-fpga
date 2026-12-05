@@ -1098,7 +1098,7 @@ static void test_requested_absolute_emits_absolute(void)
     reach_injecting_pad(&s);
 
     const int16_t values[INJ_SESSION_PAD_CHANNELS] = {200, 0, 0, 0, 0, 0, 8};
-    assert(inj_session_request_absolute(&s, INJ_ABSOLUTE_FLAG_LX | INJ_ABSOLUTE_FLAG_HAT, values));
+    assert(inj_session_request_absolute(&s, INJ_ABSOLUTE_FLAG_LX | INJ_ABSOLUTE_FLAG_HAT, values, false));
     assert(inj_session_pending_request(&s));
 
     uint8_t type = 0u;
@@ -1118,15 +1118,15 @@ static void test_requested_absolute_emits_absolute(void)
     assert(!inj_session_pending_request(&s));
 
     // Mask 0 is a real command: the release goes out.
-    assert(inj_session_request_absolute(&s, 0u, values));
+    assert(inj_session_request_absolute(&s, 0u, values, false));
     (void)next_frame(&s, &type, p);
     memcpy(&abs, p, sizeof(abs));
     assert(type == INJ_TYPE_ABSOLUTE && abs.flags == 0u && abs.command_sequence == 2u);
 
     // The one request slot is shared with the other kinds.
-    assert(inj_session_request_absolute(&s, INJ_ABSOLUTE_FLAG_LY, values));
+    assert(inj_session_request_absolute(&s, INJ_ABSOLUTE_FLAG_LY, values, false));
     assert(!inj_session_request_buttons(&s, 0x1u, 0u));
-    assert(!inj_session_request_absolute(&s, INJ_ABSOLUTE_FLAG_LY, values));
+    assert(!inj_session_request_absolute(&s, INJ_ABSOLUTE_FLAG_LY, values, false));
 }
 
 // A channel the layout does not carry is dropped from the mask and counted; a
@@ -1139,7 +1139,7 @@ static void test_absolute_drops_unmapped_channels_and_refuses_on_a_mouse(void)
     // without one (the map was built before; only the request filter reads axes).
     s.layout.axes = (uint8_t)(s.layout.axes & ~HID_LAYOUT_AXIS_BIT(HID_PAD_KIND_HAT));
     const int16_t values[INJ_SESSION_PAD_CHANNELS] = {1, 2, 3, 4, 5, 6, 7};
-    assert(inj_session_request_absolute(&s, INJ_ABSOLUTE_FLAG_RX | INJ_ABSOLUTE_FLAG_HAT, values));
+    assert(inj_session_request_absolute(&s, INJ_ABSOLUTE_FLAG_RX | INJ_ABSOLUTE_FLAG_HAT, values, false));
     assert(s.axis_drops == 1u);
     uint8_t type = 0u;
     uint8_t p[INJ_FRAME_PAYLOAD_SIZE];
@@ -1150,7 +1150,7 @@ static void test_absolute_drops_unmapped_channels_and_refuses_on_a_mouse(void)
 
     inj_session_t m;
     reach_injecting(&m);
-    assert(!inj_session_request_absolute(&m, INJ_ABSOLUTE_FLAG_LX, values));
+    assert(!inj_session_request_absolute(&m, INJ_ABSOLUTE_FLAG_LX, values, false));
     assert(m.requests_refused == 1u);
     assert(!inj_session_request_absolute_release_in(&m, 8u));
 }
@@ -1195,7 +1195,7 @@ static void test_explicit_absolute_supersedes_pending_release_timer(void)
     assert(inj_session_request_absolute_release_in(&s, 3u));
 
     const int16_t values[INJ_SESSION_PAD_CHANNELS] = {9, 0, 0, 0, 0, 0, 0};
-    assert(inj_session_request_absolute(&s, INJ_ABSOLUTE_FLAG_LX, values));
+    assert(inj_session_request_absolute(&s, INJ_ABSOLUTE_FLAG_LX, values, false));
     uint8_t type = 0u;
     uint8_t p[INJ_FRAME_PAYLOAD_SIZE];
     (void)next_frame(&s, &type, p);
@@ -1207,6 +1207,137 @@ static void test_explicit_absolute_supersedes_pending_release_timer(void)
     tick(&s, 4u);
     assert(s.requests_sent == 1u);
     assert(s.absolute_releases == 0u);
+}
+
+// The timer counts retired slots, not free ones, and the release goes out in
+// the slot the timer runs out, ahead of a queued request. Behind requests, a
+// steady stream of pad.btn kept the axes held for as long as it lasted.
+static void test_release_timer_is_not_starved_by_requests(void)
+{
+    inj_session_t s;
+    reach_injecting_pad(&s);
+    assert(inj_session_request_absolute_release_in(&s, 3u));
+    assert(inj_session_absolute_release_pending(&s));
+
+    uint8_t type = 0u;
+    uint8_t p[INJ_FRAME_PAYLOAD_SIZE];
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        assert(inj_session_request_buttons(&s, (uint64_t)(i & 1u), 0u));
+        (void)next_frame(&s, &type, p);
+        assert(type == INJ_TYPE_BUTTON_STATE);
+    }
+    // Third slot: the timer runs out with a button request queued.
+    assert(inj_session_request_buttons(&s, 1u, 0u));
+    (void)next_frame(&s, &type, p);
+    inj_absolute_payload_t abs;
+    memcpy(&abs, p, sizeof(abs));
+    assert(type == INJ_TYPE_ABSOLUTE && abs.flags == 0u);
+    assert(s.absolute_releases == 1u);
+    assert(!inj_session_absolute_release_pending(&s));
+    // The request kept its place and goes out next.
+    (void)next_frame(&s, &type, p);
+    assert(type == INJ_TYPE_BUTTON_STATE);
+    tick(&s, 4u);
+    assert(s.absolute_releases == 1u);
+}
+
+// kmcmd builds a setter's vector on a hold it read as running. If the release
+// went out between that read and the enqueue, the vector would re-hold the
+// released channels with no timer, so it is refused; without the expectation,
+// or while the timer still runs, it is taken.
+static void test_absolute_built_on_an_ended_hold_is_refused(void)
+{
+    inj_session_t s;
+    reach_injecting_pad(&s);
+    const int16_t values[INJ_SESSION_PAD_CHANNELS] = {9, 5, 0, 0, 0, 0, 0};
+    uint8_t type = 0u;
+    uint8_t p[INJ_FRAME_PAYLOAD_SIZE];
+
+    assert(inj_session_request_absolute_release_in(&s, 2u));
+    assert(inj_session_request_absolute(&s, INJ_ABSOLUTE_FLAG_LX, values, true));
+    (void)next_frame(&s, &type, p);
+    assert(type == INJ_TYPE_ABSOLUTE);
+
+    assert(inj_session_request_absolute_release_in(&s, 1u));
+    (void)next_frame(&s, &type, p);  // the release
+    assert(s.absolute_releases == 1u);
+    assert(!inj_session_request_absolute(&s, INJ_ABSOLUTE_FLAG_LX | INJ_ABSOLUTE_FLAG_LY, values,
+                                         true));
+    assert(!inj_session_pending_request(&s));
+    assert(inj_session_request_absolute(&s, INJ_ABSOLUTE_FLAG_LY, values, false));
+}
+
+// A map the bitstream cannot accept is rejected every time. After
+// INJ_SESSION_REJECT_LIMIT in a row the session stops re-uploading on every
+// report and waits out a backoff, keeping the error for the console.
+static void test_repeated_rejection_backs_off_and_records_the_error(void)
+{
+    inj_session_t s;
+    inj_session_init(&s);
+    inj_session_set_link(&s, true);
+    offer_boot_mouse(&s);
+    inj_report_fragment_payload_t frag = boot_fragment();
+
+    for (uint16_t generation = 1u; generation <= INJ_SESSION_REJECT_LIMIT; ++generation) {
+        inj_session_observe_report(&s, &frag);
+        assert(inj_session_phase(&s) == INJ_PHASE_SEND_BEGIN);
+        run_upload_from(&s, (uint8_t)(1u + (generation - 1u) * 5u));  // five frames per upload
+        inj_map_status_payload_t bad = commit_status(generation, INJ_MAP_STATUS_STATUS_REJECTED);
+        bad.error = INJ_MAP_STATUS_ERROR_UNSUPPORTED_FIELD;
+        bad.entry_index = 2u;
+        inj_session_observe_map_status(&s, &bad);
+        assert(inj_session_phase(&s) == INJ_PHASE_WAIT_REPORT);
+    }
+    assert(s.map_rejections == INJ_SESSION_REJECT_LIMIT);
+    assert(s.last_map_error == INJ_MAP_STATUS_ERROR_UNSUPPORTED_FIELD);
+    assert(s.last_map_error_entry == 2u);
+
+    // Backing off: reports no longer start an upload...
+    inj_session_observe_report(&s, &frag);
+    assert(inj_session_phase(&s) == INJ_PHASE_WAIT_REPORT);
+    uint8_t slot[INJ_FRAME_SIZE];
+    for (uint32_t i = 0u; i < INJ_SESSION_REJECT_BACKOFF_SLOTS - 1u; ++i) {
+        (void)inj_session_fill_tx(&s, slot);
+    }
+    inj_session_observe_report(&s, &frag);
+    assert(inj_session_phase(&s) == INJ_PHASE_WAIT_REPORT);
+    // ...until the backoff has run out.
+    (void)inj_session_fill_tx(&s, slot);
+    inj_session_observe_report(&s, &frag);
+    assert(inj_session_phase(&s) == INJ_PHASE_SEND_BEGIN);
+}
+
+// A REJECTED for an upload that already timed out names its own, older
+// generation. Taken for the upload now waiting, it aborted that one and
+// counted toward the backoff.
+static void test_a_late_rejection_for_an_older_upload_is_ignored(void)
+{
+    inj_session_t s;
+    inj_session_init(&s);
+    inj_session_set_link(&s, true);
+    offer_boot_mouse(&s);
+    inj_report_fragment_payload_t frag = boot_fragment();
+    uint8_t slot[INJ_FRAME_SIZE];
+
+    inj_session_observe_report(&s, &frag);
+    run_upload_from(&s, 1u);  // generation 1, then its MAP_STATUS is lost
+    for (uint32_t i = 0u; i < INJ_SESSION_COMMIT_TIMEOUT_SLOTS; ++i) {
+        (void)inj_session_fill_tx(&s, slot);
+    }
+    assert(inj_session_phase(&s) == INJ_PHASE_WAIT_REPORT);
+
+    inj_session_observe_report(&s, &frag);
+    run_upload_from(&s, 6u);  // generation 2
+    assert(inj_session_phase(&s) == INJ_PHASE_WAIT_COMMIT);
+
+    const inj_map_status_payload_t late = commit_status(1u, INJ_MAP_STATUS_STATUS_REJECTED);
+    inj_session_observe_map_status(&s, &late);
+    assert(inj_session_phase(&s) == INJ_PHASE_WAIT_COMMIT);
+    assert(s.map_rejections == 0u);
+
+    const inj_map_status_payload_t ok = commit_status(2u, INJ_MAP_STATUS_STATUS_COMMIT_ACCEPTED);
+    inj_session_observe_map_status(&s, &ok);
+    assert(inj_session_phase(&s) == INJ_PHASE_INJECTING);
 }
 
 // inj_session_device_class in every phase: UNKNOWN with the link down or no
@@ -1241,6 +1372,10 @@ int main(void)
 {
     test_full_lifecycle();
     test_rejection_retries_with_new_generation();
+    test_repeated_rejection_backs_off_and_records_the_error();
+    test_a_late_rejection_for_an_older_upload_is_ignored();
+    test_release_timer_is_not_starved_by_requests();
+    test_absolute_built_on_an_ended_hold_is_refused();
     test_link_drop_resumes_with_the_cached_layout();
     test_requested_relative_preempts_the_paced_drift();
     test_requested_wheel_sets_only_the_wheel_flag();

@@ -394,16 +394,23 @@ static bool km_ready(void *ctx)
     return link_inject_ready();
 }
 
-static bool km_absolute(void *ctx, uint8_t mask, const int16_t normalized[KMCMD_PAD_CHANNELS])
+static bool km_absolute(void *ctx, uint8_t mask, const int16_t normalized[KMCMD_PAD_CHANNELS],
+                        bool expect_hold)
 {
     (void)ctx;
-    return link_inject_request_absolute(mask, normalized);
+    return link_inject_request_absolute(mask, normalized, expect_hold);
 }
 
 static bool km_absolute_hold(void *ctx, uint32_t ms)
 {
     (void)ctx;
     return link_inject_request_absolute_hold(ms);
+}
+
+static bool km_absolute_hold_active(void *ctx)
+{
+    (void)ctx;
+    return link_inject_absolute_hold_active();
 }
 
 // kmcmd's numbering is a copy of the session's and the wire's, kept without an
@@ -435,6 +442,7 @@ static const kmcmd_ops_t s_kmcmd_ops = {
     .physical_mask = km_physical_mask,
     .absolute = km_absolute,
     .absolute_hold = km_absolute_hold,
+    .absolute_hold_active = km_absolute_hold_active,
     .ready = km_ready,
     .device_class = km_device_class,
     .ctx = NULL,

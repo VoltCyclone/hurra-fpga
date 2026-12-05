@@ -762,6 +762,15 @@ def test_rejects_invalid_layouts_crc_generations_and_unsupported_fields() -> Non
                 MapError.ENDPOINT,
             ),
             (
+                # The engine keeps four endpoint bits: 0x11 would alias endpoint 1.
+                {"entries": [field("x", 0, 8, endpoint_number=0x11)]},
+                MapError.ENDPOINT,
+            ),
+            (
+                {"entries": [field("x", 0, 8, endpoint_number=16)]},
+                MapError.ENDPOINT,
+            ),
+            (
                 # BUTTON and RELATIVE together name no class.
                 {
                     "entries": [

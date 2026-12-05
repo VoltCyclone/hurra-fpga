@@ -174,10 +174,19 @@ typedef struct {
     // normalized[k], a clear bit releases it. Values are -32768..32767 for the
     // six axes and the raw 0..7 / KMCMD_PAD_HAT_NULL for the hat; the sink
     // scales to each field's logical range, because only it has the layout.
-    bool (*absolute)(void *ctx, uint8_t mask, const int16_t normalized[KMCMD_PAD_CHANNELS]);
+    // `expect_hold`: the vector was built on a pad.hold the sink reported as
+    // still running. If the hold ended since, the vector would re-hold what the
+    // release just let go, so the sink refuses it and kmcmd re-reads the hold.
+    bool (*absolute)(void *ctx, uint8_t mask, const int16_t normalized[KMCMD_PAD_CHANNELS],
+                     bool expect_hold);
 
     // Arm the sink's release timer: after `ms` it sends mask 0 by itself.
     bool (*absolute_hold)(void *ctx, uint32_t ms);
+
+    // True while that timer is armed or its release is still waiting to go
+    // out. kmcmd keeps its held mirror for as long as this is true and clears
+    // it once it is false. NULL: the mirror is cleared when the timer is armed.
+    bool (*absolute_hold_active)(void *ctx);
 
     // True once the FPGA would honour a command: link up, session active, field
     // map committed and the active generation matching. A NULL `ready` is NOT

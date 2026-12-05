@@ -318,7 +318,7 @@ class ReportInjectionDataPlane(Elaboratable):
                         self.sequence_class_allowed,
                         Mux(
                             is_command,
-                            Mux(command_fresh, command_ready, 1),
+                            Mux(command_fresh, command_ready | engine.command_unserved, 1),
                             1,
                         ),
                         1,
@@ -356,6 +356,9 @@ class ReportInjectionDataPlane(Elaboratable):
             | ~supported_rx
             | ((is_map_begin | is_map_entry | is_map_commit) & ~map_message_allowed)
             | (is_command & ~command_fresh)
+            # Fresh, but for a layout the active map does not declare: the
+            # engine can never ack it. Dropped and counted like a stale one.
+            | (is_command & engine.command_unserved & ~command_ready)
         )
 
         with m.If(invalidate):

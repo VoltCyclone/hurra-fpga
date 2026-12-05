@@ -1123,7 +1123,10 @@ def test_residual_overflow_rejects_command_without_wrapping_pending_state() -> N
     simulation.run()
 
 
-def test_zero_delta_relative_command_waits_for_native_report() -> None:
+def test_zero_delta_relative_command_acks_a_still_device() -> None:
+    # A RELATIVE that moves nothing is acked through one stationary report
+    # carrying no motion, as a redundant ABSOLUTE is. Skipping it in the scan
+    # left it to the unserved verdict, and the plane dropped it.
     entry = map_entry(
         bit_offset=0,
         bit_width=8,
@@ -1151,15 +1154,6 @@ def test_zero_delta_relative_command_waits_for_native_report() -> None:
         ctx.set(engine.relative_x, 0)
         ctx.set(engine.relative_command_sequence, 0x66)
 
-        for _ in range(4):
-            await pulse_sof(ctx, engine)
-            for _ in range(8):
-                await ctx.tick("usb")
-                assert not ctx.get(engine.output_valid)
-                assert not ctx.get(engine.relative_ready)
-        assert ctx.get(engine.last_committed_command_sequence) == 0
-
-        await push_report(ctx, engine, bytes([0]))
         emitted, acknowledgements = await drain_report(ctx, engine, 1)
         ctx.set(engine.relative_valid, 0)
         assert emitted == bytes([0])
@@ -2673,7 +2667,6 @@ async def _wait_for_silent_ack(ctx, engine, ready, *, cycles: int = 400) -> None
 
 
 def test_native_only_absolute_acks_a_still_device_with_nothing_on_the_wire() -> None:
-    # The inverse of test_zero_delta_relative_command_waits_for_native_report.
     harness = InjectionHarness()
     engine = harness.engine
     simulation = Simulator(harness)
@@ -2762,3 +2755,309 @@ def test_native_only_relative_residual_is_acked_and_rides_the_next_native() -> N
 
     simulation.add_testbench(bench)
     simulation.run()
+
+
+# --- Review fixes: still-device CLEAR, immediate scans, unservable commands -----
+
+
+def _set_clear(ctx, engine, flags: int, *, sequence: int) -> None:
+    ctx.set(engine.clear_valid, 1)
+    ctx.set(engine.clear_flags, flags)
+    ctx.set(engine.clear_command_sequence, sequence)
+
+
+def _engine_simulation():
+    harness = InjectionHarness()
+    simulation = Simulator(harness)
+    simulation.add_clock(1e-6, domain="usb")
+    return harness, simulation
+
+
+def test_clear_is_acked_on_a_still_native_only_device() -> None:
+    # CLEAR names no layout, and the stationary scan had no predicate for it: on
+    # a device sending nothing it waited for the next native report with the
+    # plane's RX queue blocked behind it.
+    harness, simulation = _engine_simulation()
+    engine = harness.engine
+
+    async def bench(ctx) -> None:
+        await commit_map(ctx, harness.map_store, _absolute_entries(), native_only=True)
+        _set_absolute(
+            ctx,
+            engine,
+            mask=INJ_ABSOLUTE_FLAG_LX,
+            values={INJ_MAP_ENTRY_CHANNEL_LX: 200},
+            sequence=0xB1,
+        )
+        await _wait_for_silent_ack(ctx, engine, engine.absolute_ready)
+        ctx.set(engine.absolute_valid, 0)
+        assert ctx.get(engine.held_mask) == INJ_ABSOLUTE_FLAG_LX
+
+        _set_clear(ctx, engine, INJ_CLEAR_FLAG_ABSOLUTE, sequence=0xB2)
+        await _wait_for_silent_ack(ctx, engine, engine.clear_ready)
+        ctx.set(engine.clear_valid, 0)
+        assert ctx.get(engine.held_mask) == 0
+        assert ctx.get(engine.last_committed_command_sequence) == 0xB2
+
+        await push_report(ctx, engine, bytes([0x01, 50, 60, 0x02]))
+        emitted, _ = await drain_report(ctx, engine, PAD_REPORT_LENGTH)
+        assert emitted == bytes([0x01, 50, 60, 0x02])
+
+    simulation.add_testbench(bench)
+    simulation.run()
+
+
+def test_clear_is_acked_on_a_still_device_with_a_synthesised_report() -> None:
+    harness, simulation = _engine_simulation()
+    engine = harness.engine
+
+    async def bench(ctx) -> None:
+        await commit_map(ctx, harness.map_store, _absolute_entries())
+        _set_absolute(
+            ctx,
+            engine,
+            mask=INJ_ABSOLUTE_FLAG_LX,
+            values={INJ_MAP_ENTRY_CHANNEL_LX: 200},
+            sequence=0xB3,
+        )
+        await wait_for_output(ctx, engine)
+        await drain_report(ctx, engine, PAD_REPORT_LENGTH)
+        ctx.set(engine.absolute_valid, 0)
+
+        _set_clear(ctx, engine, INJ_CLEAR_FLAG_ALL, sequence=0xB4)
+        await wait_for_output(ctx, engine)
+        emitted, acknowledgements = await drain_report(ctx, engine, PAD_REPORT_LENGTH)
+        ctx.set(engine.clear_valid, 0)
+        assert emitted == bytes([0x00, 0x00, 0x00, 0x00])
+        assert acknowledgements == {"clear"}
+        assert ctx.get(engine.held_mask) == 0
+
+    simulation.add_testbench(bench)
+    simulation.run()
+
+
+def test_a_new_command_is_scanned_for_without_waiting_for_a_sof() -> None:
+    # No sof_tick is ever pulsed. Three commands arrive inside what would be one
+    # frame; each must retire well inside a 125 us SPI slot (7,500 cycles) so the
+    # next one finds the plane's one-deep queue empty.
+    harness, simulation = _engine_simulation()
+    engine = harness.engine
+
+    async def bench(ctx) -> None:
+        await commit_map(ctx, harness.map_store, _absolute_entries(), native_only=True)
+        for _ in range(3_000):  # let the seed walk finish with no command waiting
+            await ctx.tick("usb")
+        for sequence, mask, lx in (
+            (0xC1, INJ_ABSOLUTE_FLAG_LX, 200),
+            (0xC2, INJ_ABSOLUTE_FLAG_LX, 10),
+            (0xC3, 0, 0),
+        ):
+            _set_absolute(
+                ctx, engine, mask=mask, values={INJ_MAP_ENTRY_CHANNEL_LX: lx}, sequence=sequence
+            )
+            await _wait_for_silent_ack(ctx, engine, engine.absolute_ready, cycles=400)
+            ctx.set(engine.absolute_valid, 0)
+            await ctx.tick("usb")
+        assert ctx.get(engine.held_mask) == 0
+        assert ctx.get(engine.last_committed_command_sequence) == 0xC3
+
+    simulation.add_testbench(bench)
+    simulation.run()
+
+
+def test_a_command_for_a_layout_the_map_lacks_is_reported_unserved() -> None:
+    harness, simulation = _engine_simulation()
+    engine = harness.engine
+
+    async def bench(ctx) -> None:
+        await commit_map(ctx, harness.map_store, _absolute_entries())
+        _set_absolute(ctx, engine, mask=INJ_ABSOLUTE_FLAG_LX, sequence=0xD1, report_id=2)
+        for _ in range(6_000):
+            assert not ctx.get(engine.absolute_ready)
+            assert not ctx.get(engine.output_valid)
+            if ctx.get(engine.command_unserved):
+                break
+            await ctx.tick("usb")
+        else:
+            raise AssertionError("an unservable command was never reported")
+        ctx.set(engine.absolute_valid, 0)
+        await ctx.tick("usb")
+
+        # A command the map does carry is served, and never called unserved.
+        _set_absolute(
+            ctx,
+            engine,
+            mask=INJ_ABSOLUTE_FLAG_LX,
+            values={INJ_MAP_ENTRY_CHANNEL_LX: 200},
+            sequence=0xD2,
+        )
+        ctx.set(engine.output_ready, 1)
+        for _ in range(6_000):
+            assert not ctx.get(engine.command_unserved)
+            if ctx.get(engine.absolute_ready):
+                break
+            await ctx.tick("usb")
+        else:
+            raise AssertionError("a servable command was not acked")
+
+    simulation.add_testbench(bench)
+    simulation.run()
+
+
+def test_a_command_waiting_on_an_unseeded_layout_is_not_called_unserved() -> None:
+    # Sixteen 64-byte layouts take the seed walk a while. A command for the last
+    # one, offered from the first cycle, must wait for its seed, not be dropped.
+    harness = InjectionHarness(max_fields=16)
+    simulation = Simulator(harness)
+    simulation.add_clock(1e-6, domain="usb")
+    engine = harness.engine
+
+    async def bench(ctx) -> None:
+        entries = [
+            map_entry(
+                entry_index=index,
+                report_id=index + 1,
+                bit_offset=8,
+                bit_width=8,
+                flags=0,
+                logical_minimum=0,
+                logical_maximum=255,
+                report_length=64,
+                channel=INJ_MAP_ENTRY_CHANNEL_LX,
+            )
+            for index in range(16)
+        ]
+        await commit_map(ctx, harness.map_store, entries, native_only=True)
+        _set_absolute(
+            ctx,
+            engine,
+            mask=INJ_ABSOLUTE_FLAG_LX,
+            values={INJ_MAP_ENTRY_CHANNEL_LX: 9},
+            sequence=0xD3,
+            report_id=16,
+        )
+        for _ in range(20_000):
+            assert not ctx.get(engine.command_unserved)
+            if ctx.get(engine.absolute_ready):
+                return
+            await ctx.tick("usb")
+        raise AssertionError("the command for the last seeded layout was not acked")
+
+    simulation.add_testbench(bench)
+    simulation.run()
+
+
+def _two_pad_layouts(generation: int) -> list[MapEntryPayload]:
+    entries = _absolute_entries(report_id=1) + [
+        replace(entry, entry_index=entry.entry_index + 4)
+        for entry in _absolute_entries(report_id=2)
+    ]
+    return [replace(entry, map_generation=generation) for entry in entries]
+
+
+async def _start_commit(ctx, store, entries: list[MapEntryPayload], generation: int) -> None:
+    canonical = b"".join(entry.to_bytes() for entry in entries)
+    layouts = {(e.interface_number, e.endpoint_number, e.report_id) for e in entries}
+    ctx.set(store.candidate_map_generation, generation)
+    ctx.set(store.candidate_entry_count, len(entries))
+    ctx.set(store.candidate_layout_count, len(layouts))
+    ctx.set(store.candidate_entries_crc32, zlib.crc32(canonical))
+    ctx.set(store.begin_flags, INJ_MAP_FLAG_NATIVE_ONLY)
+    ctx.set(store.begin, 1)
+    await ctx.tick("usb")
+    ctx.set(store.begin, 0)
+    for entry in entries:
+        ctx.set(store.entry.as_value(), int.from_bytes(entry.to_bytes(), "little"))
+        ctx.set(store.entry_valid, 1)
+        await ctx.tick("usb")
+    ctx.set(store.entry_valid, 0)
+    ctx.set(store.commit, 1)
+    await ctx.tick("usb")
+    ctx.set(store.commit, 0)
+
+
+def _seed_race_trial(stall_at: int, release_before_ack: int | None) -> tuple[int, bool, bytes]:
+    """Activate a second map while the first one's seed walk is stalled.
+
+    The walk is stalled by a report blocked in OUTPUT, and released
+    ``release_before_ack`` cycles before the second commit's ack (None: after).
+    Returns the commit latency, whether an ABSOLUTE for layout 2 was acked, and
+    the next native report for it.
+    """
+    harness, simulation = _engine_simulation()
+    engine = harness.engine
+    store = harness.map_store
+    result: dict[str, object] = {}
+
+    async def bench(ctx) -> None:
+        await commit_map(ctx, store, _two_pad_layouts(1), generation=1, native_only=True)
+        for _ in range(stall_at):
+            await ctx.tick("usb")
+        ctx.set(engine.output_ready, 0)
+        ctx.set(engine.report_interface, 0)
+        ctx.set(engine.report_endpoint, 2)
+        ctx.set(engine.report_data, 0x55)
+        ctx.set(engine.report_first, 1)
+        ctx.set(engine.report_last, 1)
+        ctx.set(engine.report_valid, 1)
+        for _ in range(400):
+            if ctx.get(engine.report_ready):
+                break
+            await ctx.tick("usb")
+        await ctx.tick("usb")
+        ctx.set(engine.report_valid, 0)
+
+        await _start_commit(ctx, store, _two_pad_layouts(2), 2)
+        latency = 0
+        while not ctx.get(store.commit_ack):
+            await ctx.tick("usb")
+            latency += 1
+            assert latency < 8_000
+            if release_before_ack is not None and latency == release_before_ack:
+                ctx.set(engine.output_ready, 1)
+        result["latency"] = latency
+        ctx.set(engine.output_ready, 1)
+        for _ in range(1_500):
+            await ctx.tick("usb")
+        ctx.set(engine.output_ready, 0)
+
+        _set_absolute(
+            ctx,
+            engine,
+            mask=INJ_ABSOLUTE_FLAG_LX,
+            values={INJ_MAP_ENTRY_CHANNEL_LX: 200},
+            sequence=7,
+            report_id=2,
+        )
+        acked = False
+        for _ in range(600):
+            if ctx.get(engine.absolute_ready):
+                acked = True
+                break
+            await ctx.tick("usb")
+        await ctx.tick("usb")
+        ctx.set(engine.absolute_valid, 0)
+        result["acked"] = acked
+        await push_report(ctx, engine, bytes([2, 0, 50, 60, 0]))
+        emitted, _ = await drain_report(ctx, engine, PAD_REPORT_LENGTH + 1)
+        result["native"] = emitted
+
+    simulation.add_testbench(bench)
+    simulation.run()
+    return result["latency"], result["acked"], result["native"]
+
+
+def test_a_map_activated_during_the_seed_walk_seeds_every_layout_of_the_new_map() -> None:
+    # Resetting the seed cursor on the activation edge let a seed already in
+    # SEED_CHECK or SEED_FILL write the old map's layout under the new
+    # generation, or step the new cursor past layout 0. Sweep the release of the
+    # stalled walk across the activation edge, cycle by cycle.
+    latency, _, _ = _seed_race_trial(3, None)
+    failures = []
+    for stall_at in range(0, 12):
+        for offset in range(-2, 8):
+            release = latency - offset
+            _, acked, native = _seed_race_trial(stall_at, release)
+            if not acked or native[2] != 200:
+                failures.append((stall_at, offset, acked, native.hex()))
+    assert not failures, failures

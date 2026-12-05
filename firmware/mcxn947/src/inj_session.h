@@ -186,6 +186,20 @@ typedef struct {
     // 0 = disarmed. Written by the foreground (masked), counted down in the
     // ISR; a pending request at expiry delays the release by one slot.
     uint32_t abs_release_slots;
+    // The timer ran out while a request held the slot: the release goes out in
+    // the first free one. Cleared with the timer.
+    bool abs_release_due;
+
+    // Slots to wait before uploading a map again, after the FPGA has rejected
+    // INJ_SESSION_REJECT_LIMIT in a row. A map the bitstream does not
+    // understand is rejected every time, and re-uploading on every report is a
+    // tight loop that looks like "press something on the pad".
+    uint32_t upload_backoff_slots;
+    uint8_t consecutive_rejections;
+    // The last MAP_STATUS rejection, for the console: INJ_MAP_STATUS_ERROR_*
+    // and the entry it named. Valid when map_rejections != 0.
+    uint8_t last_map_error;
+    uint8_t last_map_error_entry;
 
     // Diagnostics (monotonic; cleared only by init).
     uint32_t requests_sent;
@@ -209,6 +223,12 @@ typedef struct {
     // ABSOLUTE frames emitted by the hold timer (not counted in requests_sent).
     uint32_t absolute_releases;
 } inj_session_t;
+
+#define INJ_SESSION_REJECT_LIMIT 3u
+#define INJ_SESSION_REJECT_BACKOFF_SLOTS 8000u  // 1 s of 125 us slots
+
+// True while pad.hold's timer is armed or its release has yet to be emitted.
+bool inj_session_absolute_release_pending(const inj_session_t *s);
 
 // Reset to WAIT_LINK and load the default pattern/pacing.
 void inj_session_init(inj_session_t *s);
@@ -290,9 +310,13 @@ bool inj_session_request_physical_mask(inj_session_t *s, uint64_t button_mask);
 // link sink, which has the layout); a clear bit releases the channel and its
 // value is ignored. Channels the layout does not map are dropped from the mask
 // and counted in axis_drops. Mask 0 is a real command: it is how every channel
-// is released. Refused unless the adopted layout is a pad.
+// is released. Refused unless the adopted layout is a pad. With `expect_hold`
+// it is also refused once the pad.hold timer has stopped running: the caller
+// built the vector on a hold that has since been released (or is about to
+// be), and queueing it would re-hold those channels with no timer.
 bool inj_session_request_absolute(inj_session_t *s, uint8_t mask,
-                                  const int16_t values[INJ_SESSION_PAD_CHANNELS]);
+                                  const int16_t values[INJ_SESSION_PAD_CHANNELS],
+                                  bool expect_hold);
 
 // Arm (or with 0, disarm) the release timer: after `slots` retired slots
 // (125 us each) fill_tx emits an ABSOLUTE with mask 0 on its own. Refused
