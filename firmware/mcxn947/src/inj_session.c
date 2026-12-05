@@ -90,6 +90,8 @@ static void forget_device(inj_session_t *s, uint16_t generation)
     s->settle_slots = 0u;
     s->commit_wait_slots = 0u;
     s->no_mouse_verdict = false;
+    s->obs_buttons = 0u;
+    s->obs_reports = 0u;
     s->upload_backoff_slots = 0u;
     s->consecutive_rejections = 0u;
     s->entry_count = 0u;
@@ -216,8 +218,82 @@ static bool is_layout_report(const inj_session_t *s, const inj_report_fragment_p
     return s->layout.report_id == 0u || frag->data[0] == s->layout.report_id;
 }
 
+#define INJ_REPORT_FRAGMENT_DATA_BYTES \
+    ((uint32_t)sizeof(((inj_report_fragment_payload_t *)0)->data))
+
+// Unsigned bits [bit, bit+width) of a little-endian report, or false if any
+// lies beyond the fragment's data.
+static bool report_bits(const uint8_t *data, uint32_t bit, uint32_t width, uint32_t *out)
+{
+    if (width == 0u || width > 32u || bit + width > 8u * INJ_REPORT_FRAGMENT_DATA_BYTES) {
+        return false;
+    }
+    uint32_t value = 0u;
+    for (uint32_t i = 0u; i < width; ++i) {
+        const uint32_t at = bit + i;
+        value |= (uint32_t)((data[at / 8u] >> (at % 8u)) & 1u) << i;
+    }
+    *out = value;
+    return true;
+}
+
+static int32_t sign_extend(uint32_t value, uint32_t width)
+{
+    if (width >= 32u) {
+        return (int32_t)value;
+    }
+    const uint32_t sign = 1u << (width - 1u);
+    return (int32_t)((value ^ sign) - sign);
+}
+
+// Read the forwarded report's buttons and X/Y into the observation. Any phase:
+// the telemetry keeps flowing after the map commits, and that is when a
+// client asks.
+static void observe_fields(inj_session_t *s, const inj_report_fragment_payload_t *frag)
+{
+    if (!s->have_layout || s->layout.device_class != HID_DEVICE_CLASS_MOUSE ||
+        !is_current_generation(s, frag->descriptor_generation) || !is_layout_report(s, frag)) {
+        return;
+    }
+    uint32_t buttons = 0u;
+    for (uint8_t i = 0u; i < s->layout.field_count; ++i) {
+        const hid_layout_field_t *f = &s->layout.fields[i];
+        uint32_t raw;
+        if (!report_bits(frag->data, f->bit_offset, f->bit_width, &raw)) {
+            continue;
+        }
+        if (f->kind == HID_MOUSE_BUTTONS) {
+            for (uint32_t b = 0u; b < f->bit_width; ++b) {
+                const uint32_t number = (uint32_t)f->usage + b;  // 1-based
+                if ((raw & (1u << b)) != 0u && number >= 1u && number <= 32u) {
+                    buttons |= 1u << (number - 1u);
+                }
+            }
+        } else if (f->kind == HID_MOUSE_X || f->kind == HID_MOUSE_Y) {
+            const int32_t v = f->logical_minimum < 0 ? sign_extend(raw, f->bit_width) : (int32_t)raw;
+            int32_t *sum = f->kind == HID_MOUSE_X ? &s->obs_sum_x : &s->obs_sum_y;
+            *sum = (int32_t)((uint32_t)*sum + (uint32_t)v);
+        }
+    }
+    s->obs_buttons = buttons;
+    s->obs_reports++;
+}
+
+bool inj_session_observation(const inj_session_t *s, uint32_t *buttons, int32_t *sum_x,
+                             int32_t *sum_y)
+{
+    if (s->obs_reports == 0u) {
+        return false;
+    }
+    *buttons = s->obs_buttons;
+    *sum_x = s->obs_sum_x;
+    *sum_y = s->obs_sum_y;
+    return true;
+}
+
 void inj_session_observe_report(inj_session_t *s, const inj_report_fragment_payload_t *frag)
 {
+    observe_fields(s, frag);
     // A report of any other generation is stale, or a new device's arriving
     // ahead of its descriptors; either way it is not the layout's report.
     if (s->phase != INJ_PHASE_WAIT_REPORT ||

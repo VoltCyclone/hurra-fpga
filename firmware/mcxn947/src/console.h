@@ -158,6 +158,38 @@ uint32_t console_flood_bytes(void);
 // Bytes the writer refused. Reported by `stats` as `txdrop`.
 uint32_t console_dropped_bytes(void);
 
+// --- The client port -----------------------------------------------------
+//
+// The MAKCU-facing CDC interface (usb_descriptors.c: interface 0, "MAKCU
+// port"). It speaks MAKCU from power-up -- a MAKCU client never sends a mode
+// command, so it must not need one -- and carries nothing of the debug
+// console: no banner, no `hurra> ` prompt, no character echo. Text lines and
+// DE AD binary frames are separated here and handed to kmcmd, which produces
+// every reply byte. The debug console above is the second CDC interface, so
+// both are reachable at once and neither can disturb the other's stream;
+// `kmmode` there switches this port's protocol (makcu, the default; kmbox;
+// off).
+
+typedef struct {
+    // As console_ops_t::write: takes what it can, never blocks.
+    uint32_t (*write)(void *ctx, const uint8_t *data, uint32_t length);
+    void *ctx;
+} console_client_ops_t;
+
+void console_client_init(const console_client_ops_t *ops);
+
+// Feed bytes received on the client port.
+void console_client_feed(const uint8_t *data, uint32_t length);
+
+// Forward unsolicited output (button/input streams). Call after kmcmd_step().
+void console_client_poll(void);
+
+// Drop a partial line or frame, e.g. when the host closes the port.
+void console_client_reset(void);
+
+// Client-port bytes the writer refused.
+uint32_t console_client_dropped_bytes(void);
+
 // --- Formatting, exposed for the host test ---------------------------------
 
 // Unsigned decimal into `out`, NUL terminated. Returns the digit count.

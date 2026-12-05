@@ -40,6 +40,11 @@ _Static_assert(CONSOLE_CPU1_FAULT_KIND_MASK == SHARED_CPU1_FAULT_KIND_MASK,
 // TinyUSB tree rather than assumed; the argument is in src/tusb_config.h.
 #define USB_CONSOLE_RHPORT 1u
 
+// CDC instances, in descriptor order (usb_descriptors.c): the MAKCU client
+// port first, the debug console second.
+#define USB_CONSOLE_CDC_KM 0u
+#define USB_CONSOLE_CDC_DEBUG 1u
+
 // The USB interrupt must never preempt the link's retirement ISR. It cannot
 // today -- retirement is short and the CPU has no deadline, only design doc
 // section 3's 107.93 us staging window -- but the two ISRs both default to
@@ -79,7 +84,7 @@ static uint32_t usb_console_write(void *ctx, const char *data, uint32_t length)
 {
     (void)ctx;
 
-    if (!tud_cdc_connected()) {
+    if (!tud_cdc_n_connected(USB_CONSOLE_CDC_DEBUG)) {
         // Not an error and not a drop worth counting against the link: with no
         // terminal attached there is nowhere for the bytes to go. Reporting
         // them as taken keeps `txdrop` meaning "the host was too slow", which
@@ -87,12 +92,27 @@ static uint32_t usb_console_write(void *ctx, const char *data, uint32_t length)
         return length;
     }
 
-    const uint32_t taken = tud_cdc_write(data, length);
+    const uint32_t taken = tud_cdc_n_write(USB_CONSOLE_CDC_DEBUG, data, length);
     // Flush immediately rather than at the end of the line. A console whose
     // last partial packet sat in the FIFO until the next command would look
     // like it had hung, and at High Speed the cost of a short packet is
     // irrelevant.
-    (void)tud_cdc_write_flush();
+    (void)tud_cdc_n_write_flush(USB_CONSOLE_CDC_DEBUG);
+    return taken;
+}
+
+// The client port's writer. Same never-block rule. DTR is not required: a
+// MAKCU sits behind a USB-UART bridge whose TX does not wait for the host's
+// DTR, and some clients never assert it. Bytes written with no reader are
+// simply flushed into a FIFO nobody drains, which TinyUSB bounds.
+static uint32_t usb_client_write(void *ctx, const uint8_t *data, uint32_t length)
+{
+    (void)ctx;
+    if (!tud_mounted()) {
+        return length;
+    }
+    const uint32_t taken = tud_cdc_n_write(USB_CONSOLE_CDC_KM, data, length);
+    (void)tud_cdc_n_write_flush(USB_CONSOLE_CDC_KM);
     return taken;
 }
 
@@ -293,10 +313,12 @@ static void usb_console_report(void)
 
     dbg_puts("[usb] vbus=");
     dbg_puts((otgsc & USBHS_OTGSC_BSV_MASK) != 0u ? "yes" : "NO ");
+    dbg_puts(" km=");
+    dbg_puts(tud_cdc_n_connected(USB_CONSOLE_CDC_KM) ? "open" : "shut");
     dbg_puts(" mounted=");
     dbg_puts(tud_mounted() ? "yes" : "no ");
     dbg_puts(" cdc=");
-    dbg_puts(tud_cdc_connected() ? "open" : "shut");
+    dbg_puts(tud_cdc_n_connected(USB_CONSOLE_CDC_DEBUG) ? "open" : "shut");
     dbg_puts(" speed=");
     switch (tud_speed_get()) {
         case TUSB_SPEED_HIGH:
@@ -435,6 +457,23 @@ static kmcmd_device_class_t km_device_class(void *ctx)
     return (kmcmd_device_class_t)link_inject_device_class();
 }
 
+static bool km_observe(void *ctx, kmcmd_observation_t *out)
+{
+    (void)ctx;
+    return link_inject_observe(&out->buttons, &out->sum_x, &out->sum_y);
+}
+
+static uint32_t km_millis(void *ctx)
+{
+    (void)ctx;
+    return platform_ticks();
+}
+
+static const console_client_ops_t s_client_ops = {
+    .write = usb_client_write,
+    .ctx = NULL,
+};
+
 static const kmcmd_ops_t s_kmcmd_ops = {
     .relative = km_relative,
     .buttons = km_buttons,
@@ -444,6 +483,8 @@ static const kmcmd_ops_t s_kmcmd_ops = {
     .absolute_hold_active = km_absolute_hold_active,
     .ready = km_ready,
     .device_class = km_device_class,
+    .observe = km_observe,
+    .millis = km_millis,
     .ctx = NULL,
 };
 
@@ -451,6 +492,7 @@ void usb_console_init(void)
 {
     console_init(&s_console_ops);
     kmcmd_init(&s_kmcmd_ops);
+    console_client_init(&s_client_ops);
     usb_console_hardware_init();
 
     NVIC_SetPriority(USB1_HS_IRQn, USB_CONSOLE_IRQ_PRIORITY);
@@ -477,7 +519,7 @@ void usb_console_poll(void)
     tud_task();
 
     static bool s_was_connected;
-    const bool connected = tud_cdc_connected();
+    const bool connected = tud_cdc_n_connected(USB_CONSOLE_CDC_DEBUG);
     if (connected && !s_was_connected) {
         console_greet();
     }
@@ -488,12 +530,29 @@ void usb_console_poll(void)
     // loop away from link_poll() for as long as the burst lasted.
     uint8_t buffer[64];
     uint32_t budget = 4u;
-    while (budget-- > 0u && tud_cdc_available() > 0u) {
-        const uint32_t count = tud_cdc_read(buffer, sizeof(buffer));
+    while (budget-- > 0u && tud_cdc_n_available(USB_CONSOLE_CDC_DEBUG) > 0u) {
+        const uint32_t count = tud_cdc_n_read(USB_CONSOLE_CDC_DEBUG, buffer, sizeof(buffer));
         if (count == 0u) {
             break;
         }
         console_feed(buffer, count);
+    }
+
+    // The client port. A MAKCU client streams commands, so its budget is
+    // larger, but still bounded for the same reason.
+    static bool s_km_was_mounted;
+    const bool mounted = tud_mounted();
+    if (mounted != s_km_was_mounted) {
+        console_client_reset();
+        s_km_was_mounted = mounted;
+    }
+    budget = 8u;
+    while (budget-- > 0u && tud_cdc_n_available(USB_CONSOLE_CDC_KM) > 0u) {
+        const uint32_t count = tud_cdc_n_read(USB_CONSOLE_CDC_KM, buffer, sizeof(buffer));
+        if (count == 0u) {
+            break;
+        }
+        console_client_feed(buffer, count);
     }
 
     console_flood_step();
@@ -515,6 +574,7 @@ void usb_console_poll(void)
     // foreground away from link_poll() -- and therefore away from the ERR051588
     // recovery path -- for the length of a large move.
     (void)kmcmd_step();
+    console_client_poll();
 
     const uint32_t now = platform_ticks();
     if (now - s_report_ms >= USB_CONSOLE_REPORT_MS) {

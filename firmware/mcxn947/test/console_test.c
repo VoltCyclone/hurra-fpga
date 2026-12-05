@@ -525,15 +525,18 @@ static void test_flood_shortfall_is_not_a_drop(void)
     assert(console_dropped_bytes() == before);
 }
 
-// --- KMBox / MAKCU command input --------------------------------------------
+// --- The MAKCU client port ----------------------------------------------------
 //
-// The console is the transport for the third-party km.* grammar; kmcmd_test.c
-// covers the grammar itself. What is asserted here is only the wiring: that a
-// km line reaches the parser, that it does so LAST so no existing command is
-// shadowed, and that the mode switch works from the console.
+// kmcmd_test.c covers the command set; what is asserted here is the byte
+// stream a MAKCU client sees on the client port: no banner, no `hurra> `
+// prompt and no character echo of the debug console; MAKCU's own `>>> `
+// framing; and DE AD binary frames, which share the stream with text, taken
+// whole wherever they appear. Every expectation is exact bytes.
 
 static uint32_t g_km_relatives;
 static int32_t g_km_dx;
+static uint32_t g_km_masks[16];
+static uint32_t g_km_mask_count;
 
 static bool km_relative(void *ctx, int16_t dx, int16_t dy, int16_t wheel, int16_t pan)
 {
@@ -546,10 +549,38 @@ static bool km_relative(void *ctx, int16_t dx, int16_t dy, int16_t wheel, int16_
     return true;
 }
 
+static bool km_buttons(void *ctx, uint32_t mask, uint32_t hold_ms)
+{
+    (void)ctx;
+    (void)hold_ms;
+    if (g_km_mask_count < 16u) {
+        g_km_masks[g_km_mask_count++] = mask;
+    }
+    return true;
+}
+
 static bool km_ready(void *ctx)
 {
     (void)ctx;
     return true;
+}
+
+static uint32_t g_km_buttons_seen;
+
+static bool km_observe(void *ctx, kmcmd_observation_t *out)
+{
+    (void)ctx;
+    out->buttons = g_km_buttons_seen;
+    out->sum_x = 0;
+    out->sum_y = 0;
+    return true;
+}
+
+static capture_t g_client;
+
+static uint32_t client_write(void *ctx, const uint8_t *data, uint32_t length)
+{
+    return capture_write(ctx, (const char *)data, length);
 }
 
 static void setup_with_km(void)
@@ -557,34 +588,256 @@ static void setup_with_km(void)
     setup(0xFFFFFFFFu);
     g_km_relatives = 0u;
     g_km_dx = 0;
+    g_km_mask_count = 0u;
+    g_km_buttons_seen = 0u;
     const kmcmd_ops_t km_ops = {
         .relative = km_relative,
-        .buttons = NULL,
+        .buttons = km_buttons,
         .physical_mask = NULL,
         .ready = km_ready,
+        .observe = km_observe,
         .ctx = NULL,
     };
     kmcmd_init(&km_ops);
+    memset(&g_client, 0, sizeof(g_client));
+    g_client.budget = 0xFFFFFFFFu;
+    const console_client_ops_t client_ops = {
+        .write = client_write,
+        .ctx = &g_client,
+    };
+    console_client_init(&client_ops);
 }
 
-// Default is off, so a console that nobody has switched over behaves exactly
-// as it did before this existed. Enabling it is an explicit act.
-static void test_km_input_is_off_until_enabled(void)
+static void client_feed_bytes(const void *data, uint32_t length)
 {
-    setup_with_km();
-    feed("km.move(10,0)\r");
-    assert(captured("unknown command"));
-    assert(!kmcmd_pending());
+    g_client.length = 0u;
+    console_client_feed((const uint8_t *)data, length);
+}
 
-    feed("kmmode makcu\r");
-    assert(kmcmd_mode() == KMCMD_MODE_MAKCU);
-    feed("km.move(10,0)\r");
-    assert(kmcmd_pending());
+static void client_feed(const char *s)
+{
+    client_feed_bytes(s, (uint32_t)strlen(s));
+}
+
+static void expect_client_bytes(const void *bytes, uint32_t n)
+{
+    if (g_client.length != n || memcmp(g_client.text, bytes, n) != 0) {
+        fprintf(stderr, "client: expected %u bytes, got %u:", n, g_client.length);
+        for (uint32_t i = 0u; i < g_client.length; ++i) {
+            fprintf(stderr, " %02X", (uint8_t)g_client.text[i]);
+        }
+        fprintf(stderr, "\n");
+        assert(false);
+    }
+}
+
+static void expect_client(const char *s)
+{
+    expect_client_bytes(s, (uint32_t)strlen(s));
+}
+
+static void drain_km(void)
+{
     while (kmcmd_pending()) {
         (void)kmcmd_step();
     }
-    assert(g_km_dx == 10);
 }
+
+// MAKCU out of the box: no mode command, no banner, the documented probe.
+static void test_client_port_speaks_makcu_by_default(void)
+{
+    setup_with_km();
+    assert(kmcmd_mode() == KMCMD_MODE_MAKCU);
+    client_feed("km.version()\r\n");
+    expect_client("km.MAKCU\r\n>>> ");
+    client_feed("km.version()\r");
+    expect_client("km.MAKCU\r\n>>> ");
+    client_feed("km.version()\n");
+    expect_client("km.MAKCU\r\n>>> ");
+    // Nothing of the debug console leaks onto the client port.
+    assert(g_capture.length == 0u);
+}
+
+static void test_client_port_framing_and_echo(void)
+{
+    setup_with_km();
+    // Echo off (the default): a mutation is silent, a query is result+prompt,
+    // and there is no per-character echo.
+    client_feed("km.move(10,0)\r\n");
+    expect_client("");
+    client_feed("km.left()\r\n");
+    expect_client("0\r\n>>> ");
+    client_feed("km.nope()\r\n");
+    expect_client("ERR\r\n>>> ");
+    // Echo on: the line, then the reply.
+    client_feed("km.echo(1)\r\n");
+    expect_client("km.echo(1)\r\n>>> ");
+    client_feed("km.move(5,0)\r\n");
+    expect_client("km.move(5,0)\r\n>>> ");
+    client_feed("km.left()\r\n");
+    expect_client("km.left()\r\n0\r\n>>> ");
+    client_feed("km.nope()\r\n");
+    expect_client("km.nope()\r\nERR\r\n>>> ");
+    client_feed("km.echo(0)\r\n");
+    expect_client("");
+    drain_km();
+    assert(g_km_dx == 15);
+}
+
+static void test_client_port_button_query_and_click(void)
+{
+    setup_with_km();
+    client_feed("km.left()\r\n");
+    expect_client("0\r\n>>> ");
+    g_km_buttons_seen = 0x01u;
+    client_feed("km.left()\r\n");
+    expect_client("1\r\n>>> ");
+    client_feed("km.left(1)\r\nkm.left()\r\n");
+    expect_client("3\r\n>>> ");
+    drain_km();
+    client_feed("km.left()\r\n");
+    expect_client("2\r\n>>> ");
+    client_feed("km.left(0)\r\nkm.click(2,3,40)\r\n");
+    expect_client("");
+    drain_km();  // no clock: every press is due at once
+    // The pending left release goes out folded into the first press (0x02:
+    // left up, right down); the engine restores 0 after each hold.
+    assert(g_km_mask_count == 4u);
+    assert(g_km_masks[1] == 0x02u && g_km_masks[2] == 0x02u && g_km_masks[3] == 0x02u);
+    client_feed("km.click(1,1,6000)\r\n");
+    expect_client("ERR\r\n>>> ");
+}
+
+// A command split across USB packets is one line.
+static void test_client_port_reassembles_split_lines(void)
+{
+    setup_with_km();
+    client_feed("km.ver");
+    expect_client("");
+    client_feed("sion()\r");
+    expect_client("km.MAKCU\r\n>>> ");
+    client_feed("\n");
+    expect_client("");
+}
+
+// The py-lib's 4 Mbaud switch, DE AD 05 00 A5 00 09 3D 00, used to leave the
+// '=' (0x3D) of its payload at the start of the next command.
+static void test_client_port_baud_switch_frame(void)
+{
+    setup_with_km();
+    static const uint8_t frame[] = {0xDE, 0xAD, 0x05, 0x00, 0xA5, 0x00, 0x09, 0x3D, 0x00};
+    client_feed_bytes(frame, sizeof(frame));
+    expect_client("");
+    assert(kmcmd_baud() == 4000000u);
+    client_feed("km.version()\r\n");
+    expect_client("km.MAKCU\r\n>>> ");
+    client_feed("km.baud()\r\n");
+    expect_client("4000000\r\n>>> ");
+    // The modern envelope and the A4 query.
+    static const uint8_t back[] = {0xDE, 0xAD, 0x04, 0x00, 0xA5, 0x00, 0xC2, 0x01, 0x00};
+    client_feed_bytes(back, sizeof(back));
+    expect_client("");
+    static const uint8_t query[] = {0xDE, 0xAD, 0x00, 0x00, 0xA4};
+    static const uint8_t reply[] = {0xDE, 0xAD, 0x04, 0x00, 0xA4, 0x00, 0xC2, 0x01, 0x00};
+    client_feed_bytes(query, sizeof(query));
+    expect_client_bytes(reply, sizeof(reply));
+}
+
+// Frames interleaved with text: before, after and in the middle of a line.
+static void test_client_port_frames_interleave_with_text(void)
+{
+    setup_with_km();
+    static const uint8_t stream[] = {
+        'k', 'm', '.', 'l', 'e', 'f', 't', '(', ')', '\r', '\n',
+        0xDE, 0xAD, 0x00, 0x00, 0x70,                    // API_VERSION
+        'k', 'm', '.', 'v', 'e', 'r',                    // a line, interrupted...
+        0xDE, 0xAD, 0x04, 0x00, 0x18, 0x07, 0x00, 0x00, 0x00,  // MOVE 7,0 (silent)
+        's', 'i', 'o', 'n', '(', ')', '\r', '\n',        // ...and resumed
+        0xDE, 0xAD, 0x00, 0x00, 0x20,                    // keyboard: rejected
+    };
+    static const uint8_t want[] = {
+        '0', '\r', '\n', '>', '>', '>', ' ',
+        0xDE, 0xAD, 0x04, 0x00, 0x70, 0x01, 0x00, 0x00, 0x00,
+        'k', 'm', '.', 'M', 'A', 'K', 'C', 'U', '\r', '\n', '>', '>', '>', ' ',
+        0xDE, 0xAD, 0x01, 0x00, 0x20, 0xFF,
+    };
+    client_feed_bytes(stream, sizeof(stream));
+    expect_client_bytes(want, sizeof(want));
+    drain_km();
+    assert(g_km_dx == 7);
+
+    // The same stream one byte at a time.
+    setup_with_km();
+    g_client.length = 0u;
+    for (uint32_t i = 0u; i < sizeof(stream); ++i) {
+        console_client_feed(&stream[i], 1u);
+    }
+    expect_client_bytes(want, sizeof(want));
+}
+
+static void test_client_port_stray_bytes(void)
+{
+    setup_with_km();
+    // A 0xDE that is not a frame is dropped; the byte after it is text.
+    static const uint8_t stray[] = {0xDE, 'k', 'm', '.', 'l', 'e', 'f', 't', '(', ')', '\r'};
+    client_feed_bytes(stray, sizeof(stray));
+    expect_client("0\r\n>>> ");
+    // Other control and high bytes are not part of any command.
+    static const uint8_t noise[] = {0x00, 0x07, 'k', 'm', 0x80, '.', 'l', 'e', 'f', 't', '(', ')', '\r'};
+    client_feed_bytes(noise, sizeof(noise));
+    expect_client("0\r\n>>> ");
+    // A line longer than the limit is refused, never acted on truncated.
+    char longline[KMCMD_LINE_MAX + 20u];
+    memset(longline, ' ', sizeof(longline));
+    memcpy(longline, "km.move(1,1)", 12u);
+    longline[sizeof(longline) - 2u] = ')';
+    longline[sizeof(longline) - 1u] = '\r';
+    client_feed_bytes(longline, sizeof(longline));
+    expect_client("ERR\r\n>>> ");
+    assert(!kmcmd_pending());
+    // An over-long binary payload is consumed whole and rejected.
+    uint8_t big[5u + KMCMD_FRAME_PAYLOAD_MAX + 10u];
+    memset(big, 0, sizeof(big));
+    const uint32_t len = KMCMD_FRAME_PAYLOAD_MAX + 10u;
+    big[0] = 0xDE;
+    big[1] = 0xAD;
+    big[2] = (uint8_t)len;
+    big[3] = (uint8_t)(len >> 8);
+    big[4] = 0x18;
+    client_feed_bytes(big, sizeof(big));
+    static const uint8_t reject[] = {0xDE, 0xAD, 0x01, 0x00, 0x18, 0xFF};
+    expect_client_bytes(reject, sizeof(reject));
+    client_feed("km.version()\r");
+    expect_client("km.MAKCU\r\n>>> ");
+}
+
+static void test_client_port_streams_events(void)
+{
+    setup_with_km();
+    client_feed("km.buttons(1)\r\n");
+    expect_client("");
+    g_km_buttons_seen = 0x02u;
+    (void)kmcmd_step();
+    g_client.length = 0u;
+    console_client_poll();
+    expect_client_bytes("km.\x02\r\n", 6u);
+}
+
+static void test_client_port_off_mode_and_reset(void)
+{
+    setup_with_km();
+    kmcmd_set_mode(KMCMD_MODE_OFF);
+    client_feed("km.version()\r\n");
+    expect_client("");
+    kmcmd_set_mode(KMCMD_MODE_MAKCU);
+    // A partial line from before a close is dropped.
+    client_feed("km.move(1,");
+    console_client_reset();
+    client_feed("km.version()\r");
+    expect_client("km.MAKCU\r\n>>> ");
+}
+
+// --- the debug console's side ------------------------------------------------
 
 static void test_kmmode_accepts_each_mode_and_reports_it(void)
 {
@@ -608,45 +861,35 @@ static void test_kmmode_accepts_each_mode_and_reports_it(void)
     assert(captured("kmmode off|makcu|kmbox"));
 }
 
-// The parser is consulted only after every built-in command has had its turn,
-// so enabling km input can never shadow `stats` -- which is the one command the
-// step-4 gate is read through.
-static void test_km_input_does_not_shadow_builtins(void)
+// km.* lines belong to the client port; on the debug console they are not
+// commands, and nothing is injected.
+static void test_debug_console_does_not_take_km_lines(void)
 {
     setup_with_km();
-    feed("kmmode makcu\r");
+    feed("km.move(10,0)\r");
+    assert(captured("unknown command"));
+    assert(!kmcmd_pending());
+    assert(g_client.length == 0u);
     feed("stats\r");
     assert(g_stats_calls == 1u);
-    feed("version\r");
-    assert(captured("mcxn947"));
     feed("help\r");
     assert(captured("kmmode"));
-}
-
-// The parser's reply has to reach the wire, or a MAKCU host waiting for the
-// `>>>` prompt hangs.
-static void test_km_reply_is_emitted(void)
-{
-    setup_with_km();
-    feed("kmmode makcu\r");
-    feed("km.move(1,2)\r");
-    assert(captured(">>>"));
-
-    // And a refusal is visible for a command this device cannot express.
-    feed("km.moveto(1,2)\r");
-    assert(captured("!noabsolute"));
 }
 
 static void test_stats_reports_km_counters(void)
 {
     setup_with_km();
-    feed("kmmode makcu\r");
-    feed("km.move(1,2)\r");
-    feed("km.moveto(1,2)\r");
+    client_feed("km.move(1,2)\r");
+    client_feed("km.moveto(-1,2)\r");
+    static const uint8_t frame[] = {0xDE, 0xAD, 0x00, 0x00, 0xA4};
+    client_feed_bytes(frame, sizeof(frame));
     memset(&g_stats, 0, sizeof(g_stats));
     feed("stats\r");
-    assert(captured("km_ok=1"));
+    assert(captured("km_ok=2"));
     assert(captured("km_no=1"));
+    assert(captured("km_frames=1"));
+    assert(captured("km_baud=115200"));
+    assert(captured("km_last=badargs"));
 }
 
 static void test_no_provider_is_survivable(void)
@@ -689,10 +932,17 @@ int main(void)
     test_flood_yields_when_the_writer_is_full();
     test_short_writes_are_counted();
     test_flood_shortfall_is_not_a_drop();
-    test_km_input_is_off_until_enabled();
+    test_client_port_speaks_makcu_by_default();
+    test_client_port_framing_and_echo();
+    test_client_port_button_query_and_click();
+    test_client_port_reassembles_split_lines();
+    test_client_port_baud_switch_frame();
+    test_client_port_frames_interleave_with_text();
+    test_client_port_stray_bytes();
+    test_client_port_streams_events();
+    test_client_port_off_mode_and_reset();
     test_kmmode_accepts_each_mode_and_reports_it();
-    test_km_input_does_not_shadow_builtins();
-    test_km_reply_is_emitted();
+    test_debug_console_does_not_take_km_lines();
     test_stats_reports_km_counters();
     test_no_provider_is_survivable();
 

@@ -215,6 +215,11 @@ bool link_inject_request_absolute_hold(uint32_t ms);
 // True while that timer is armed or its release has not yet been sent.
 bool link_inject_absolute_hold_active(void);
 
+// What the PC is being sent, from the FPGA's forwarded-report telemetry: the
+// button mask (bit n = button n+1) and running X/Y totals. False until a
+// report of the adopted mouse layout has been seen, or while mcu_ready is low.
+bool link_inject_observe(uint32_t *buttons, int32_t *sum_x, int32_t *sum_y);
+
 // What is attached, as inj_session_device_class() reports it (an
 // inj_device_class_t value): UNKNOWN until a verdict or while mcu_ready is
 // low, NONE for a keyboard, MOUSE or PAD once a layout is adopted.
