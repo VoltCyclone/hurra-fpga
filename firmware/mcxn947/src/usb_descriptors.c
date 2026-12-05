@@ -44,6 +44,7 @@ enum {
     STRING_MANUFACTURER,
     STRING_PRODUCT,
     STRING_SERIAL,
+    STRING_CDC_KM_INTERFACE,
     STRING_CDC_INTERFACE,
     STRING_COUNT,
 };
@@ -81,17 +82,32 @@ const uint8_t *tud_descriptor_device_cb(void)
 
 // --- Configuration ---------------------------------------------------------
 
+// Two CDC-ACM functions. TinyUSB numbers CDC instances in descriptor order, so
+// interface 0 is instance 0 (USB_CONSOLE_CDC_KM in usb_console.c) and
+// interface 2 is instance 1 (USB_CONSOLE_CDC_DEBUG).
+//
+// Instance 0 is the MAKCU client port and comes first on purpose: it is the
+// one a MAKCU client is pointed at, and it must speak MAKCU from power-up with
+// no banner, prompt or echo of its own. The debug console moved to the second
+// function so that it stays reachable -- concurrently, while a client is
+// driving the first -- without any detection rule that a client's byte stream
+// could trip. The ChipIdea HS controller has 8 endpoints; this uses 1..4.
 enum {
-    ITF_NUM_CDC = 0,
+    ITF_NUM_CDC_KM = 0,
+    ITF_NUM_CDC_KM_DATA,
+    ITF_NUM_CDC,
     ITF_NUM_CDC_DATA,
     ITF_NUM_TOTAL,
 };
 
-#define EPNUM_CDC_NOTIF 0x81
-#define EPNUM_CDC_OUT 0x02
-#define EPNUM_CDC_IN 0x82
+#define EPNUM_CDC_KM_NOTIF 0x81
+#define EPNUM_CDC_KM_OUT 0x02
+#define EPNUM_CDC_KM_IN 0x82
+#define EPNUM_CDC_NOTIF 0x83
+#define EPNUM_CDC_OUT 0x04
+#define EPNUM_CDC_IN 0x84
 
-#define CONFIG_TOTAL_LEN (TUD_CONFIG_DESC_LEN + TUD_CDC_DESC_LEN)
+#define CONFIG_TOTAL_LEN (TUD_CONFIG_DESC_LEN + 2 * TUD_CDC_DESC_LEN)
 
 // The bulk max packet size is the one field that differs between the speeds,
 // so the two configurations are generated from one macro with it substituted.
@@ -100,6 +116,8 @@ enum {
 // it would get after a speed change.
 #define CDC_CONFIG_DESC(bulk_mps)                                                            \
     TUD_CONFIG_DESCRIPTOR(1, ITF_NUM_TOTAL, 0, CONFIG_TOTAL_LEN, 0x00, 100),                 \
+        TUD_CDC_DESCRIPTOR(ITF_NUM_CDC_KM, STRING_CDC_KM_INTERFACE, EPNUM_CDC_KM_NOTIF, 8,   \
+                           EPNUM_CDC_KM_OUT, EPNUM_CDC_KM_IN, (bulk_mps)),                   \
         TUD_CDC_DESCRIPTOR(ITF_NUM_CDC, STRING_CDC_INTERFACE, EPNUM_CDC_NOTIF, 8,            \
                            EPNUM_CDC_OUT, EPNUM_CDC_IN, (bulk_mps))
 
@@ -159,6 +177,7 @@ static const char *const s_strings[STRING_COUNT] = {
     // Fixed placeholder. See the header comment: DIEID is revision/die and
     // the PUF may not be touched on the boot path.
     [STRING_SERIAL] = "000000000001",
+    [STRING_CDC_KM_INTERFACE] = "hurra-adapter km port",
     [STRING_CDC_INTERFACE] = "hurra-adapter console",
 };
 

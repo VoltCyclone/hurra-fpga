@@ -65,7 +65,8 @@
 
 #define CFG_TUD_ENDPOINT0_SIZE 64
 
-#define CFG_TUD_CDC 1
+// Two: the MAKCU client port and the debug console (usb_descriptors.c).
+#define CFG_TUD_CDC 2
 #define CFG_TUD_MSC 0
 #define CFG_TUD_HID 0
 #define CFG_TUD_MIDI 0
