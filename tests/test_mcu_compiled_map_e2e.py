@@ -328,7 +328,7 @@ def test_relative_lands_in_the_16bit_axes_of_a_report_id_mouse(tmp_path: Path) -
             y=-5,
             wheel=1,
             pan=0,
-            hold_reports=0,
+            hold_ms=0,
         )
         await send_rx(ctx, plane, INJ_TYPE_RELATIVE, rel.to_bytes(), sequence=0x40)
 
@@ -360,7 +360,7 @@ def test_injected_button_lands_after_the_report_id_byte(tmp_path: Path) -> None:
             report_id=2,
             flags=0,
             buttons=0b1,
-            hold_reports=0,
+            hold_ms=0,
         )
         await send_rx(ctx, plane, INJ_TYPE_BUTTON_STATE, state.to_bytes(), sequence=0x40)
 
@@ -400,7 +400,7 @@ def test_a_mouse_on_interface_five_endpoint_twelve_is_injectable(tmp_path: Path)
             y=0,
             wheel=0,
             pan=0,
-            hold_reports=0,
+            hold_ms=0,
         )
         await send_rx(ctx, plane, INJ_TYPE_RELATIVE, rel.to_bytes(), sequence=0x40)
         native = bytes([0x00, 0x05, 0x00])
@@ -483,7 +483,7 @@ def test_absolute_sets_a_still_pad_and_the_next_native_carries_it(tmp_path: Path
             lease_generation=MAP_GENERATION,
             map_generation=MAP_GENERATION,
             command_sequence=1,
-            hold_reports=0,
+            hold_ms=0,
             interface_number=PAD_INTERFACE,
             endpoint_number=PAD_ENDPOINT,
             report_id=1,

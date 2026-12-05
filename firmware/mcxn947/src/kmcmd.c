@@ -20,7 +20,6 @@ static kmcmd_mode_t s_mode;
 // so a plain `s_echo` would answer an un-inited parser's query with silence,
 // and a MAKCU host reads until `>>>`.
 static bool s_echo_off;
-static uint32_t s_reports_per_ms;
 
 // Injected button state, and which physical buttons are suppressed. Both are
 // STATE, not events: a press that arrives while another button is held must
@@ -62,7 +61,7 @@ static int32_t s_step_cap;
 
 // Pending click. `s_click_release_pending` is the second half of a click whose
 // release this module drives itself; a click given an explicit hold instead
-// leaves the release to the engine's hold_reports and queues no second half.
+// leaves the release to the engine's hold_ms and queues no second half.
 // The release clears `s_click_release_mask`, the buttons that press put down,
 // not `s_click_mask`: a new km.click can replace the mask before the old
 // release has gone out.
@@ -747,25 +746,18 @@ static void handle_click(reply_t *reply, const char *name, const int32_t *args, 
             emit_refusal(reply, name, "badargs");
             return;
         }
-        if (s_reports_per_ms == 0u) {
-            // No declared report rate, so there is no honest conversion from
-            // milliseconds to hold_reports. Refuse rather than invent one.
-            emit_refusal(reply, name, "noclock");
-            return;
-        }
         if (repeats > 1u) {
-            // A held click's release is timed by the engine's hold_reports, not
+            // A held click's release is timed by the engine's hold_ms, not
             // by us, so we cannot tell when one click ends and the next may
             // begin. Repeating them would merge presses at an interval this
             // module has no clock to measure.
             emit_refusal(reply, name, "noclock");
             return;
         }
-        uint64_t reports = (uint64_t)args[2] * (uint64_t)s_reports_per_ms;
-        if (reports > 65535u) {
-            reports = 65535u;  // hold_reports is u16 on the wire; clamp, never wrap
-        }
-        hold = (uint32_t)reports;
+        // The engine times the hold in wall-clock milliseconds from the host's
+        // frame ticks, so the request goes out as asked. u16 on the wire:
+        // clamp, never wrap.
+        hold = (args[2] > 65535) ? 65535u : (uint32_t)args[2];
     }
 
     const char *blocked = sink_blocked(s_ops.buttons != NULL, false);
@@ -1169,7 +1161,7 @@ bool kmcmd_step(void)
         s_buttons = mask;
         s_buttons_sent = mask;
         s_click_remaining--;
-        // With an explicit hold the engine's hold_reports drives the release
+        // With an explicit hold the engine's hold_ms drives the release
         // (injection.py arms a click-release target from it), so queueing one
         // here would cut the press short. Without one we owe the release.
         s_click_release_mask = s_click_mask;
@@ -1281,19 +1273,11 @@ kmcmd_mode_t kmcmd_mode(void)
     return s_mode;
 }
 
-void kmcmd_set_reports_per_ms(uint32_t reports_per_ms)
-{
-    s_reports_per_ms = reports_per_ms;
-}
-
 void kmcmd_init(const kmcmd_ops_t *ops)
 {
     s_ops = *ops;
     s_mode = KMCMD_MODE_OFF;
     s_echo_off = false;
-    // 8 kHz High Speed, the rate the injection plane is designed around. An
-    // integrator on a Full Speed link should set 1.
-    s_reports_per_ms = 8u;
     s_buttons = 0u;
     s_buttons_sent = 0u;
     s_physical = 0u;

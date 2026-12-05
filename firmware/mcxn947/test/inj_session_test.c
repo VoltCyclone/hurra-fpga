@@ -468,9 +468,9 @@ static void test_default_drift_is_zero(void)
 }
 
 // A click's press half is an injected button mask with a hold; its release half
-// is the same mask cleared. hold_reports is the one RELATIVE-adjacent field the
-// gateware actually wires (engine.button_hold_reports at gateware.py:371 is the
-// only hold_reports wiring in the whole design), so BUTTON_STATE is the only
+// is the same mask cleared. hold_ms is the one RELATIVE-adjacent field the
+// gateware actually wires (engine.button_hold_ms at gateware.py:371 is the
+// only hold_ms wiring in the whole design), so BUTTON_STATE is the only
 // command on this link that can time anything for itself.
 static void test_requested_buttons_emit_button_state(void)
 {
@@ -487,7 +487,7 @@ static void test_requested_buttons_emit_button_state(void)
     inj_button_state_payload_t st;
     memcpy(&st, payload, sizeof(st));
     assert(st.buttons == 0x5u);
-    assert(st.hold_reports == 400u);
+    assert(st.hold_ms == 400u);
     assert(st.map_generation == s.active_map_generation);
     assert(!inj_session_pending_request(&s));
 }
@@ -1110,7 +1110,7 @@ static void test_requested_absolute_emits_absolute(void)
     memcpy(&abs, p, sizeof(abs));
     assert(abs.lease_generation == 1u && abs.map_generation == 1u);
     assert(abs.command_sequence == 1u);
-    assert(abs.hold_reports == 0u);
+    assert(abs.hold_ms == 0u);
     assert(abs.interface_number == 3u && abs.endpoint_number == 4u && abs.report_id == 1u);
     assert(abs.flags == (INJ_ABSOLUTE_FLAG_LX | INJ_ABSOLUTE_FLAG_HAT));
     assert(abs.lx == 200 && abs.ly == 0 && abs.hat == 8);

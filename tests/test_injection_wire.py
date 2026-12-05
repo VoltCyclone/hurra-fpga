@@ -146,7 +146,7 @@ EXPECTED_LAYOUTS = {
         ("y", 14, 2),
         ("wheel", 16, 2),
         ("pan", 18, 2),
-        ("hold_reports", 20, 2),
+        ("hold_ms", 20, 2),
         ("reserved", 22, 4),
     ),
     "BUTTON_STATE": (
@@ -159,7 +159,7 @@ EXPECTED_LAYOUTS = {
         ("report_id", 10, 1),
         ("flags", 11, 1),
         ("buttons", 12, 8),
-        ("hold_reports", 20, 2),
+        ("hold_ms", 20, 2),
         ("reserved", 22, 4),
     ),
     "PHYSICAL_MASK": (
@@ -197,7 +197,7 @@ EXPECTED_LAYOUTS = {
         ("lease_generation", 0, 2),
         ("map_generation", 2, 2),
         ("command_sequence", 4, 2),
-        ("hold_reports", 6, 2),
+        ("hold_ms", 6, 2),
         ("interface_number", 8, 1),
         ("endpoint_number", 9, 1),
         ("report_id", 10, 1),
@@ -463,7 +463,7 @@ def test_relative_golden_payload():
         y=0x1234,
         wheel=-0x1234,
         pan=0x7FFF,
-        hold_reports=0x9ABC,
+        hold_ms=0x9ABC,
     ).to_bytes()
     assert payload == RELATIVE_GOLDEN_PAYLOAD
     assert payload.hex() == "2211443366558877090a0b0ffeff3412ccedff7fbc9a00000000"
@@ -484,7 +484,7 @@ def test_structured_pack_rejects_unassigned_flags():
             y=0,
             wheel=0,
             pan=0,
-            hold_reports=0,
+            hold_ms=0,
         ).to_bytes()
 
 
@@ -515,7 +515,7 @@ def test_absolute_golden_payload():
         lease_generation=0x1122,
         map_generation=0x3344,
         command_sequence=0x5566,
-        hold_reports=0x7788,
+        hold_ms=0x7788,
         interface_number=9,
         endpoint_number=10,
         report_id=11,

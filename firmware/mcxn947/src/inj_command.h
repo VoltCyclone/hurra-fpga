@@ -53,7 +53,7 @@ spi_frame_result_t inj_build_relative(uint8_t slot[INJ_FRAME_SIZE], uint8_t fram
 
 // The held pad vector (ABSOLUTE): flags is the FULL held set, bit k = channel
 // k held at its named value; a clear bit releases that channel and its value
-// is ignored. hold_reports must be 0 (the FPGA ignores it in v1).
+// is ignored. hold_ms must be 0: the FPGA ignores it, the pad hold is MCU-timed.
 spi_frame_result_t inj_build_absolute(uint8_t slot[INJ_FRAME_SIZE], uint8_t frame_sequence,
                                       const inj_absolute_payload_t *payload);
 

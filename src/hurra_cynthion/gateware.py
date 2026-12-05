@@ -67,6 +67,9 @@ class ReportInjectionDataPlane(Elaboratable):
         self.output_report_id = Signal(8)
 
         self.sof_tick = Signal()
+        #: The host link is High Speed, so ``sof_tick`` is a 125 us microframe
+        #: rather than a 1 ms frame.
+        self.high_speed = Signal()
         self.session_active = Signal()
         self.link_ready = Signal()
         #: Bit n: endpoint number n is sending boot-protocol reports. Its
@@ -96,6 +99,10 @@ class ReportInjectionDataPlane(Elaboratable):
         self.engine = ReportInjectionEngine(self.map_store)
         self.monitor = ReportMonitor(depth=2)
         self.descriptor_export = DescriptorExportEngine(descriptor_store)
+
+        #: Free-running (wrapping) milliseconds, counted from ``sof_tick``. The
+        #: engine times click holds against it.
+        self.millisecond_count = Signal(32)
 
         # Saturating integration diagnostics.
         self.accepted_report_count = Signal(32)
@@ -415,7 +422,7 @@ class ReportInjectionDataPlane(Elaboratable):
             engine.button_endpoint.eq(rx_staged_payload[72:80]),
             engine.button_report_id.eq(rx_staged_payload[80:88]),
             engine.button_buttons.eq(rx_staged_payload[96:160]),
-            engine.button_hold_reports.eq(rx_staged_payload[160:176]),
+            engine.button_hold_ms.eq(rx_staged_payload[160:176]),
             engine.button_command_sequence.eq(rx_staged_payload[32:48]),
             engine.mask_valid.eq(
                 rx_staged_valid
@@ -469,7 +476,7 @@ class ReportInjectionDataPlane(Elaboratable):
             self.report_ready.eq(engine.report_ready),
             engine.sof_tick.eq(self.sof_tick),
             engine.boot_protocol.eq(self.boot_protocol),
-            engine.accepted_report_count.eq(self.accepted_report_count),
+            engine.millisecond_count.eq(self.millisecond_count),
             monitor.report_valid.eq(engine.output_valid),
             monitor.report_data.eq(engine.output_data),
             monitor.report_first.eq(engine.output_first),
@@ -503,6 +510,23 @@ class ReportInjectionDataPlane(Elaboratable):
             | engine.absolute_ready
             | engine.clear_ready
         )
+        # Eight microframe ticks to the millisecond at High Speed, one frame
+        # tick at Full Speed. The prescaler restarts on a speed change so the
+        # first millisecond after it is never a fraction.
+        microframe_phase = Signal(3)
+        high_speed_q = Signal()
+        m.d.usb += high_speed_q.eq(self.high_speed)
+        with m.If(self.high_speed != high_speed_q):
+            m.d.usb += microframe_phase.eq(0)
+        with m.Elif(self.sof_tick):
+            with m.If(~self.high_speed | (microframe_phase == 7)):
+                m.d.usb += [
+                    microframe_phase.eq(0),
+                    self.millisecond_count.eq(self.millisecond_count + 1),
+                ]
+            with m.Else():
+                m.d.usb += microframe_phase.eq(microframe_phase + 1)
+
         with m.If(native_input_start):
             m.d.usb += native_transaction.eq(1)
         with m.If(report_accept):
@@ -954,6 +978,7 @@ class CynthionMouseHostTop(Elaboratable):
             host.report_ready.eq(injection_plane.report_ready),
             injection_plane.output_ready.eq(device.report_ready),
             injection_plane.sof_tick.eq(host.scheduler.frame_tick),
+            injection_plane.high_speed.eq(host.high_speed),
             injection_plane.session_active.eq(plane_session_active),
             injection_plane.link_ready.eq(plane_link_ready),
             injection_plane.boot_protocol.eq(plane_boot_protocol),

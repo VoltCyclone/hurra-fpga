@@ -195,7 +195,7 @@ bool link_inject_request_relative(int16_t x, int16_t y, int16_t wheel, int16_t p
 // Queue the injected button mask, or which of the real device's buttons are
 // suppressed. All three requests share the session's single slot, so a pending
 // motion step refuses a button request and vice versa -- the queue is one deep.
-bool link_inject_request_buttons(uint64_t mask, uint16_t hold_reports);
+bool link_inject_request_buttons(uint64_t mask, uint16_t hold_ms);
 bool link_inject_request_physical_mask(uint64_t button_mask);
 
 // Queue the held pad vector. `mask` bit k holds channel k; normalized[k] is

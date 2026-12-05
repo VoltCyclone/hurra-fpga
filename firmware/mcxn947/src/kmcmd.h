@@ -23,7 +23,7 @@
 // --- What this device can and cannot express --------------------------------
 //
 // The FPGA offers RELATIVE (additive: candidate = real_delta + injected),
-// BUTTON_STATE (a u64 injected button mask plus hold_reports), PHYSICAL_MASK
+// BUTTON_STATE (a u64 injected button mask plus hold_ms), PHYSICAL_MASK
 // (a u64 button mask and NOTHING ELSE -- there is no motion mask) and CLEAR.
 // Three consequences run through everything below:
 //
@@ -162,9 +162,9 @@ typedef struct {
     // budget is kept and retried on a later kmcmd_step().
     bool (*relative)(void *ctx, int16_t dx, int16_t dy, int16_t wheel, int16_t pan);
 
-    // Set the injected button mask (BUTTON_STATE). `hold_reports` is 0 for a
+    // Set the injected button mask (BUTTON_STATE). `hold_ms` is 0 for a
     // plain state change and non-zero for a click's press half.
-    bool (*buttons)(void *ctx, uint32_t mask, uint32_t hold_reports);
+    bool (*buttons)(void *ctx, uint32_t mask, uint32_t hold_ms);
 
     // Set the PHYSICAL_MASK button mask -- which of the real device's buttons
     // are suppressed on the way to the PC.
@@ -214,13 +214,6 @@ void kmcmd_init(const kmcmd_ops_t *ops);
 
 void kmcmd_set_mode(kmcmd_mode_t mode);
 kmcmd_mode_t kmcmd_mode(void);
-
-// Reports per millisecond, used only to turn a click's requested hold in
-// milliseconds into BUTTON_STATE.hold_reports. This module has no clock, so the
-// rate is declared rather than measured: 8 is the High Speed 8 kHz figure the
-// injection plane is designed around, and 1 is the Full Speed case. Setting it
-// to 0 makes a click with an explicit delay refuse instead of guessing.
-void kmcmd_set_reports_per_ms(uint32_t reports_per_ms);
 
 // Try to handle one edited console line. `reply` receives a NUL-terminated
 // response, empty when the mode calls for silence; it is truncated rather than

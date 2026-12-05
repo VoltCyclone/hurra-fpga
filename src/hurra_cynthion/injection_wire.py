@@ -309,7 +309,7 @@ INJ_RELATIVE_FLAG_PAN = 8
 INJ_ABSOLUTE_LEASE_GENERATION_OFFSET = 0
 INJ_ABSOLUTE_MAP_GENERATION_OFFSET = 2
 INJ_ABSOLUTE_COMMAND_SEQUENCE_OFFSET = 4
-INJ_ABSOLUTE_HOLD_REPORTS_OFFSET = 6
+INJ_ABSOLUTE_HOLD_MS_OFFSET = 6
 INJ_ABSOLUTE_INTERFACE_NUMBER_OFFSET = 8
 INJ_ABSOLUTE_ENDPOINT_NUMBER_OFFSET = 9
 INJ_ABSOLUTE_REPORT_ID_OFFSET = 10
@@ -330,7 +330,7 @@ INJ_BUTTON_STATE_ENDPOINT_NUMBER_OFFSET = 9
 INJ_BUTTON_STATE_REPORT_ID_OFFSET = 10
 INJ_BUTTON_STATE_FLAGS_OFFSET = 11
 INJ_BUTTON_STATE_BUTTONS_OFFSET = 12
-INJ_BUTTON_STATE_HOLD_REPORTS_OFFSET = 20
+INJ_BUTTON_STATE_HOLD_MS_OFFSET = 20
 INJ_CLEAR_LEASE_GENERATION_OFFSET = 0
 INJ_CLEAR_MAP_GENERATION_OFFSET = 2
 INJ_CLEAR_COMMAND_SEQUENCE_OFFSET = 4
@@ -428,7 +428,7 @@ INJ_RELATIVE_X_OFFSET = 12
 INJ_RELATIVE_Y_OFFSET = 14
 INJ_RELATIVE_WHEEL_OFFSET = 16
 INJ_RELATIVE_PAN_OFFSET = 18
-INJ_RELATIVE_HOLD_REPORTS_OFFSET = 20
+INJ_RELATIVE_HOLD_MS_OFFSET = 20
 INJ_REPORT_FRAGMENT_DESCRIPTOR_GENERATION_OFFSET = 0
 INJ_REPORT_FRAGMENT_INTERFACE_NUMBER_OFFSET = 2
 INJ_REPORT_FRAGMENT_ENDPOINT_NUMBER_OFFSET = 3
@@ -449,7 +449,7 @@ PAYLOAD_LAYOUTS = {
         ("lease_generation", 0, 2),
         ("map_generation", 2, 2),
         ("command_sequence", 4, 2),
-        ("hold_reports", 6, 2),
+        ("hold_ms", 6, 2),
         ("interface_number", 8, 1),
         ("endpoint_number", 9, 1),
         ("report_id", 10, 1),
@@ -472,7 +472,7 @@ PAYLOAD_LAYOUTS = {
         ("report_id", 10, 1),
         ("flags", 11, 1),
         ("buttons", 12, 8),
-        ("hold_reports", 20, 2),
+        ("hold_ms", 20, 2),
         ("reserved", 22, 4),
     ),
     "CLEAR": (
@@ -602,7 +602,7 @@ PAYLOAD_LAYOUTS = {
         ("y", 14, 2),
         ("wheel", 16, 2),
         ("pan", 18, 2),
-        ("hold_reports", 20, 2),
+        ("hold_ms", 20, 2),
         ("reserved", 22, 4),
     ),
     "REPORT_FRAGMENT": (
@@ -630,7 +630,7 @@ _PAYLOAD_FIELDS = {
         ("lease_generation", 0, "u16", 2, False),
         ("map_generation", 2, "u16", 2, False),
         ("command_sequence", 4, "u16", 2, False),
-        ("hold_reports", 6, "u16", 2, False),
+        ("hold_ms", 6, "u16", 2, False),
         ("interface_number", 8, "u8", 1, False),
         ("endpoint_number", 9, "u8", 1, False),
         ("report_id", 10, "u8", 1, False),
@@ -653,7 +653,7 @@ _PAYLOAD_FIELDS = {
         ("report_id", 10, "u8", 1, False),
         ("flags", 11, "u8", 1, False),
         ("buttons", 12, "u64", 8, False),
-        ("hold_reports", 20, "u16", 2, False),
+        ("hold_ms", 20, "u16", 2, False),
         ("reserved", 22, "u32", 4, True),
     ),
     "CLEAR": (
@@ -783,7 +783,7 @@ _PAYLOAD_FIELDS = {
         ("y", 14, "i16", 2, False),
         ("wheel", 16, "i16", 2, False),
         ("pan", 18, "i16", 2, False),
-        ("hold_reports", 20, "u16", 2, False),
+        ("hold_ms", 20, "u16", 2, False),
         ("reserved", 22, "u32", 4, True),
     ),
     "REPORT_FRAGMENT": (
@@ -813,7 +813,7 @@ class AbsolutePayload:
     lease_generation: int
     map_generation: int
     command_sequence: int
-    hold_reports: int
+    hold_ms: int
     interface_number: int
     endpoint_number: int
     report_id: int
@@ -845,7 +845,7 @@ class ButtonStatePayload:
     report_id: int
     flags: int
     buttons: int
-    hold_reports: int
+    hold_ms: int
 
     def to_bytes(self) -> bytes:
         return _pack_payload("BUTTON_STATE", self.__dict__)
@@ -1076,7 +1076,7 @@ class RelativePayload:
     y: int
     wheel: int
     pan: int
-    hold_reports: int
+    hold_ms: int
 
     def to_bytes(self) -> bytes:
         return _pack_payload("RELATIVE", self.__dict__)

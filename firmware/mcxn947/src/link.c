@@ -1604,10 +1604,10 @@ bool link_inject_request_relative(int16_t x, int16_t y, int16_t wheel, int16_t p
     return queued;
 }
 
-bool link_inject_request_buttons(uint64_t mask, uint16_t hold_reports)
+bool link_inject_request_buttons(uint64_t mask, uint16_t hold_ms)
 {
     const uint32_t was_enabled = link_retire_irq_mask();
-    const bool queued = inj_session_request_buttons(&s_inj, mask, hold_reports);
+    const bool queued = inj_session_request_buttons(&s_inj, mask, hold_ms);
     link_retire_irq_restore(was_enabled);
     return queued;
 }

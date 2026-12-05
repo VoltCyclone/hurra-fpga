@@ -71,7 +71,7 @@ static bool sink_relative(void *ctx, int16_t dx, int16_t dy, int16_t wheel, int1
     return true;
 }
 
-static bool sink_buttons(void *ctx, uint32_t mask, uint32_t hold_reports)
+static bool sink_buttons(void *ctx, uint32_t mask, uint32_t hold_ms)
 {
     (void)ctx;
     if (g_refuse_after == 0u) {
@@ -79,7 +79,7 @@ static bool sink_buttons(void *ctx, uint32_t mask, uint32_t hold_reports)
     }
     g_refuse_after--;
     if (g_mask_count < SINK_MAX) {
-        g_mask_hold[g_mask_count] = hold_reports;
+        g_mask_hold[g_mask_count] = hold_ms;
         g_mask_writes[g_mask_count++] = mask;
     }
     return true;
@@ -729,17 +729,16 @@ static void test_click_presses_and_releases(void)
     assert(g_mask_writes[g_mask_count - 1u] == 0u);
 }
 
-// BUTTON_STATE carries hold_reports (u16), so a requested hold has somewhere
-// real to go. The conversion needs a report rate, and this module has no clock,
-// so the rate is an explicit setting rather than a guess -- see kmcmd.h.
-static void test_click_delay_becomes_hold_reports(void)
+// BUTTON_STATE carries hold_ms (u16). The engine times it in wall-clock
+// milliseconds from the host's frame ticks, so the delay goes out as asked,
+// whatever the device's report rate.
+static void test_click_delay_becomes_hold_ms(void)
 {
     setup();
-    kmcmd_set_reports_per_ms(8u);  // 8 kHz High Speed, per CLAUDE.md
     assert(line("km.click(1,1,50)") == KMCMD_HANDLED);
     drain();
     assert(g_mask_writes[0] == KMCMD_BUTTON_LEFT);
-    assert(g_mask_hold[0] == 400u);  // 50 ms * 8 reports/ms
+    assert(g_mask_hold[0] == 50u);
 }
 
 // The engine restores the pre-click mask when a timed click's hold expires. If
@@ -748,13 +747,12 @@ static void test_click_delay_becomes_hold_reports(void)
 static void test_timed_click_on_a_held_button_leaves_it_releasable(void)
 {
     setup();
-    kmcmd_set_reports_per_ms(8u);
     assert(line("km.left(1)") == KMCMD_HANDLED);
     assert(g_mask_count == 1u);
     assert(line("km.click(1,1,50)") == KMCMD_HANDLED);
     drain();
     assert(g_mask_count == 2u);
-    assert(g_mask_writes[1] == KMCMD_BUTTON_LEFT && g_mask_hold[1] == 400u);
+    assert(g_mask_writes[1] == KMCMD_BUTTON_LEFT && g_mask_hold[1] == 50u);
 
     assert(line("km.left(0)") == KMCMD_HANDLED);
     assert(g_mask_count == 3u);
@@ -762,7 +760,6 @@ static void test_timed_click_on_a_held_button_leaves_it_releasable(void)
 
     // A click on a button that was up still ends up, with nothing to send.
     setup();
-    kmcmd_set_reports_per_ms(8u);
     assert(line("km.click(1,1,50)") == KMCMD_HANDLED);
     drain();
     assert(g_mask_count == 1u);
@@ -777,7 +774,6 @@ static void test_timed_click_on_a_held_button_leaves_it_releasable(void)
 static void test_timed_click_after_a_silent_release_restores_the_sent_mask(void)
 {
     setup();
-    kmcmd_set_reports_per_ms(8u);
     assert(line("km.left(1)") == KMCMD_HANDLED);
     assert(line("km.left(2)") == KMCMD_HANDLED);
     assert(line("km.click(2,1,50)") == KMCMD_HANDLED);
@@ -833,15 +829,18 @@ static void test_huge_move_budgets_saturate(void)
     }
 }
 
-// hold_reports is u16 on the wire. A host asking for a minute of hold must be
+// hold_ms is u16 on the wire. A host asking for a minute of hold must be
 // clamped, not wrapped -- a wrap would turn a long hold into a short one.
 static void test_click_hold_is_clamped_not_wrapped(void)
 {
     setup();
-    kmcmd_set_reports_per_ms(8u);
-    line("km.click(1,1,60000)");  // 480000 reports, far past u16
+    line("km.click(1,1,100000)");  // past u16
     drain();
     assert(g_mask_hold[0] == 65535u);
+    setup();
+    line("km.click(1,1,60000)");  // a minute fits, and goes out as asked
+    drain();
+    assert(g_mask_hold[0] == 60000u);
 }
 
 static void test_click_rejects_an_unknown_button(void)
@@ -1447,7 +1446,7 @@ int main(void)
     test_release_after_silent_release_still_emits();
     test_button_query_does_not_emit();
     test_click_presses_and_releases();
-    test_click_delay_becomes_hold_reports();
+    test_click_delay_becomes_hold_ms();
     test_click_hold_is_clamped_not_wrapped();
     test_click_rejects_an_unknown_button();
 

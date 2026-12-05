@@ -130,7 +130,7 @@
 #define INJ_ABSOLUTE_LEASE_GENERATION_OFFSET 0u
 #define INJ_ABSOLUTE_MAP_GENERATION_OFFSET 2u
 #define INJ_ABSOLUTE_COMMAND_SEQUENCE_OFFSET 4u
-#define INJ_ABSOLUTE_HOLD_REPORTS_OFFSET 6u
+#define INJ_ABSOLUTE_HOLD_MS_OFFSET 6u
 #define INJ_ABSOLUTE_INTERFACE_NUMBER_OFFSET 8u
 #define INJ_ABSOLUTE_ENDPOINT_NUMBER_OFFSET 9u
 #define INJ_ABSOLUTE_REPORT_ID_OFFSET 10u
@@ -151,7 +151,7 @@
 #define INJ_BUTTON_STATE_REPORT_ID_OFFSET 10u
 #define INJ_BUTTON_STATE_FLAGS_OFFSET 11u
 #define INJ_BUTTON_STATE_BUTTONS_OFFSET 12u
-#define INJ_BUTTON_STATE_HOLD_REPORTS_OFFSET 20u
+#define INJ_BUTTON_STATE_HOLD_MS_OFFSET 20u
 #define INJ_CLEAR_LEASE_GENERATION_OFFSET 0u
 #define INJ_CLEAR_MAP_GENERATION_OFFSET 2u
 #define INJ_CLEAR_COMMAND_SEQUENCE_OFFSET 4u
@@ -249,7 +249,7 @@
 #define INJ_RELATIVE_Y_OFFSET 14u
 #define INJ_RELATIVE_WHEEL_OFFSET 16u
 #define INJ_RELATIVE_PAN_OFFSET 18u
-#define INJ_RELATIVE_HOLD_REPORTS_OFFSET 20u
+#define INJ_RELATIVE_HOLD_MS_OFFSET 20u
 #define INJ_REPORT_FRAGMENT_DESCRIPTOR_GENERATION_OFFSET 0u
 #define INJ_REPORT_FRAGMENT_INTERFACE_NUMBER_OFFSET 2u
 #define INJ_REPORT_FRAGMENT_ENDPOINT_NUMBER_OFFSET 3u
@@ -299,7 +299,7 @@ typedef struct __attribute__((packed)) {
     uint16_t lease_generation;
     uint16_t map_generation;
     uint16_t command_sequence;
-    uint16_t hold_reports;
+    uint16_t hold_ms;
     uint8_t interface_number;
     uint8_t endpoint_number;
     uint8_t report_id;
@@ -325,7 +325,7 @@ typedef struct __attribute__((packed)) {
     uint8_t report_id;
     uint8_t flags;
     uint64_t buttons;
-    uint16_t hold_reports;
+    uint16_t hold_ms;
     uint32_t reserved;
 } inj_button_state_payload_t;
 _Static_assert(sizeof(inj_button_state_payload_t) == INJ_FRAME_PAYLOAD_SIZE,
@@ -493,7 +493,7 @@ typedef struct __attribute__((packed)) {
     int16_t y;
     int16_t wheel;
     int16_t pan;
-    uint16_t hold_reports;
+    uint16_t hold_ms;
     uint32_t reserved;
 } inj_relative_payload_t;
 _Static_assert(sizeof(inj_relative_payload_t) == INJ_FRAME_PAYLOAD_SIZE,
@@ -530,8 +530,8 @@ _Static_assert(offsetof(inj_absolute_payload_t, map_generation) == INJ_ABSOLUTE_
                "inj_absolute_payload_t.map_generation must sit at its wire offset");
 _Static_assert(offsetof(inj_absolute_payload_t, command_sequence) == INJ_ABSOLUTE_COMMAND_SEQUENCE_OFFSET,
                "inj_absolute_payload_t.command_sequence must sit at its wire offset");
-_Static_assert(offsetof(inj_absolute_payload_t, hold_reports) == INJ_ABSOLUTE_HOLD_REPORTS_OFFSET,
-               "inj_absolute_payload_t.hold_reports must sit at its wire offset");
+_Static_assert(offsetof(inj_absolute_payload_t, hold_ms) == INJ_ABSOLUTE_HOLD_MS_OFFSET,
+               "inj_absolute_payload_t.hold_ms must sit at its wire offset");
 _Static_assert(offsetof(inj_absolute_payload_t, interface_number) == INJ_ABSOLUTE_INTERFACE_NUMBER_OFFSET,
                "inj_absolute_payload_t.interface_number must sit at its wire offset");
 _Static_assert(offsetof(inj_absolute_payload_t, endpoint_number) == INJ_ABSOLUTE_ENDPOINT_NUMBER_OFFSET,
@@ -572,8 +572,8 @@ _Static_assert(offsetof(inj_button_state_payload_t, flags) == INJ_BUTTON_STATE_F
                "inj_button_state_payload_t.flags must sit at its wire offset");
 _Static_assert(offsetof(inj_button_state_payload_t, buttons) == INJ_BUTTON_STATE_BUTTONS_OFFSET,
                "inj_button_state_payload_t.buttons must sit at its wire offset");
-_Static_assert(offsetof(inj_button_state_payload_t, hold_reports) == INJ_BUTTON_STATE_HOLD_REPORTS_OFFSET,
-               "inj_button_state_payload_t.hold_reports must sit at its wire offset");
+_Static_assert(offsetof(inj_button_state_payload_t, hold_ms) == INJ_BUTTON_STATE_HOLD_MS_OFFSET,
+               "inj_button_state_payload_t.hold_ms must sit at its wire offset");
 _Static_assert(offsetof(inj_clear_payload_t, lease_generation) == INJ_CLEAR_LEASE_GENERATION_OFFSET,
                "inj_clear_payload_t.lease_generation must sit at its wire offset");
 _Static_assert(offsetof(inj_clear_payload_t, map_generation) == INJ_CLEAR_MAP_GENERATION_OFFSET,
@@ -768,8 +768,8 @@ _Static_assert(offsetof(inj_relative_payload_t, wheel) == INJ_RELATIVE_WHEEL_OFF
                "inj_relative_payload_t.wheel must sit at its wire offset");
 _Static_assert(offsetof(inj_relative_payload_t, pan) == INJ_RELATIVE_PAN_OFFSET,
                "inj_relative_payload_t.pan must sit at its wire offset");
-_Static_assert(offsetof(inj_relative_payload_t, hold_reports) == INJ_RELATIVE_HOLD_REPORTS_OFFSET,
-               "inj_relative_payload_t.hold_reports must sit at its wire offset");
+_Static_assert(offsetof(inj_relative_payload_t, hold_ms) == INJ_RELATIVE_HOLD_MS_OFFSET,
+               "inj_relative_payload_t.hold_ms must sit at its wire offset");
 _Static_assert(offsetof(inj_report_fragment_payload_t, descriptor_generation) == INJ_REPORT_FRAGMENT_DESCRIPTOR_GENERATION_OFFSET,
                "inj_report_fragment_payload_t.descriptor_generation must sit at its wire offset");
 _Static_assert(offsetof(inj_report_fragment_payload_t, interface_number) == INJ_REPORT_FRAGMENT_INTERFACE_NUMBER_OFFSET,
