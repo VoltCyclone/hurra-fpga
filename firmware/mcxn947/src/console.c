@@ -16,6 +16,8 @@ static char s_line[CONSOLE_LINE_MAX + 1u];
 static uint32_t s_length;
 static bool s_overflowed;
 
+static uint32_t s_client_dropped;
+
 static bool s_flood;
 static uint32_t s_flood_bytes;
 static uint32_t s_dropped;
@@ -136,7 +138,7 @@ static void cmd_help(void)
                 "  flood      fill this console with output until any key is pressed\r\n"
                 "  cpu1halt   hold CPU1 in reset; the link keeps running\r\n"
                 "  cpu1start  release CPU1 again\r\n"
-                "  kmmode     show or set km.* and pad.* input: off|makcu|kmbox\r\n"
+                "  kmmode     show or set the client port's protocol: makcu|kmbox|off\r\n"
                 "  fault      trigger a CPU fault, usage|bus|hard|stack|fp (HALTS MCU)\r\n");
 }
 
@@ -297,6 +299,12 @@ static void cmd_stats(void)
     // commands and emitted ones are different numbers; without this the two
     // cannot be told apart from outside.
     console_field("km_budget", kmcmd_pending_counts());
+    console_field("km_frames", kmcmd_frames());
+    console_field("km_baud", kmcmd_baud());
+    console_field("km_txdrop", s_client_dropped);
+    // The client port only ever says ERR, as a MAKCU does; this is the why.
+    console_put("km_last=");
+    console_put(kmcmd_last_refusal()[0] != '\0' ? kmcmd_last_refusal() : "-");
     console_put("\r\n");
 }
 
@@ -398,20 +406,11 @@ static void console_dispatch(void)
     } else if (km_argument != NULL) {
         cmd_kmmode(km_argument);
     } else {
-        // The third-party grammar is consulted LAST, so no built-in command
-        // can be shadowed by a km.* name now or later -- `stats` in particular
-        // is what the step-4 gate is read through. kmcmd answers with
-        // KMCMD_NOT_MINE for anything that is not a km command, including
-        // every line while the mode is off, which is the default.
-        char reply[KMCMD_REPLY_MAX];
-        if (kmcmd_line(s_line, reply, sizeof(reply)) == KMCMD_HANDLED) {
-            if (reply[0] != '\0') {
-                console_put(reply);
-                console_put("\r\n");
-            }
-        } else {
-            console_put("unknown command; try help\r\n");
-        }
+        // km.* lines are not taken here: MAKCU clients talk to the client
+        // port (console_client_*), which has its own framing. Keeping the two
+        // apart is what lets this console keep its prompt and echo without
+        // either leaking into a client's byte stream.
+        console_put("unknown command; try help (km.* goes to the client port)\r\n");
     }
 
     s_length = 0u;
@@ -532,4 +531,174 @@ void console_init(const console_ops_t *ops)
     s_flood = false;
     s_flood_bytes = 0u;
     s_dropped = 0u;
+}
+
+// --- The client port --------------------------------------------------------
+//
+// The byte stream a MAKCU client sees. Nothing here is the debug console's: no
+// prompt of its own, no per-character echo, no banner on open. Text lines and
+// DE AD binary frames share the stream, so this is a small framer in front of
+// kmcmd, which owns every reply byte.
+//
+// 0xDE never occurs in a text command, so it starts a frame wherever it
+// appears, even mid-line; the partial line is kept and resumes after the
+// frame. That is what makes the py-lib's 4 Mbaud switch frame
+// (DE AD 05 00 A5 00 09 3D 00) safe: its payload, 0x3D '=' included, is
+// consumed as payload and never reaches the next text line. A 0xDE not
+// followed by 0xAD is dropped, and the byte after it is taken on its own.
+
+typedef enum {
+    CLIENT_TEXT = 0,
+    CLIENT_SYNC,     // saw 0xDE
+    CLIENT_LEN_LO,   // saw DE AD
+    CLIENT_LEN_HI,
+    CLIENT_CMD,
+    CLIENT_PAYLOAD,
+} client_state_t;
+
+static console_client_ops_t s_client_ops;
+static client_state_t s_client_state;
+static char s_client_line[KMCMD_LINE_MAX + 1u];
+static uint32_t s_client_length;
+static bool s_client_overflowed;
+static uint16_t s_frame_declared;
+static uint8_t s_frame_cmd;
+static uint32_t s_frame_expect;
+static uint32_t s_frame_got;
+static uint8_t s_frame_payload[KMCMD_FRAME_PAYLOAD_MAX];
+
+static void client_emit(const uint8_t *data, uint32_t length)
+{
+    if (s_client_ops.write == NULL || length == 0u) {
+        return;
+    }
+    const uint32_t taken = s_client_ops.write(s_client_ops.ctx, data, length);
+    if (taken < length) {
+        s_client_dropped += length - taken;
+    }
+}
+
+static void client_dispatch_frame(void)
+{
+    uint8_t reply[KMCMD_REPLY_MAX];
+    const uint32_t n = kmcmd_frame(s_frame_cmd, s_frame_payload, s_frame_expect, reply,
+                                   sizeof(reply));
+    client_emit(reply, n);
+    s_client_state = CLIENT_TEXT;
+}
+
+static void client_dispatch_line(void)
+{
+    uint8_t reply[KMCMD_REPLY_MAX];
+    uint32_t n;
+    s_client_line[s_client_length] = '\0';
+    if (s_client_overflowed) {
+        // Never act on a truncated line. kmcmd frames the refusal, so feed it
+        // something that cannot parse.
+        n = kmcmd_line("(", reply, sizeof(reply));
+    } else {
+        n = kmcmd_line(s_client_line, reply, sizeof(reply));
+    }
+    client_emit(reply, n);
+    s_client_length = 0u;
+    s_client_overflowed = false;
+}
+
+static void client_text_byte(uint8_t c)
+{
+    if (c == '\r' || c == '\n') {
+        // CRLF gives an empty second line, which kmcmd answers with nothing.
+        client_dispatch_line();
+        return;
+    }
+    if (c < ' ' || c > '~') {
+        return;  // not part of any command
+    }
+    if (s_client_length >= KMCMD_LINE_MAX) {
+        s_client_overflowed = true;
+        return;
+    }
+    s_client_line[s_client_length++] = (char)c;
+}
+
+void console_client_feed(const uint8_t *data, uint32_t length)
+{
+    if (kmcmd_mode() == KMCMD_MODE_OFF) {
+        return;
+    }
+    for (uint32_t i = 0u; i < length; ++i) {
+        const uint8_t c = data[i];
+        switch (s_client_state) {
+            case CLIENT_TEXT:
+                if (c == 0xDEu) {
+                    s_client_state = CLIENT_SYNC;
+                } else {
+                    client_text_byte(c);
+                }
+                break;
+            case CLIENT_SYNC:
+                if (c == 0xADu) {
+                    s_client_state = CLIENT_LEN_LO;
+                } else if (c != 0xDEu) {
+                    s_client_state = CLIENT_TEXT;
+                    client_text_byte(c);
+                }
+                break;
+            case CLIENT_LEN_LO:
+                s_frame_declared = c;
+                s_client_state = CLIENT_LEN_HI;
+                break;
+            case CLIENT_LEN_HI:
+                s_frame_declared = (uint16_t)(s_frame_declared | ((uint16_t)c << 8));
+                s_client_state = CLIENT_CMD;
+                break;
+            case CLIENT_CMD:
+                s_frame_cmd = c;
+                s_frame_expect = kmcmd_frame_payload_length(c, s_frame_declared);
+                s_frame_got = 0u;
+                if (s_frame_expect == 0u) {
+                    client_dispatch_frame();
+                } else {
+                    s_client_state = CLIENT_PAYLOAD;
+                }
+                break;
+            case CLIENT_PAYLOAD:
+                // An over-long payload is consumed in full and kept only up to
+                // the buffer; kmcmd rejects it by its length.
+                if (s_frame_got < KMCMD_FRAME_PAYLOAD_MAX) {
+                    s_frame_payload[s_frame_got] = c;
+                }
+                s_frame_got++;
+                if (s_frame_got == s_frame_expect) {
+                    client_dispatch_frame();
+                }
+                break;
+        }
+    }
+}
+
+void console_client_poll(void)
+{
+    uint8_t events[KMCMD_EVENTS_MAX];
+    const uint32_t n = kmcmd_take_events(events, sizeof(events));
+    client_emit(events, n);
+}
+
+void console_client_reset(void)
+{
+    s_client_state = CLIENT_TEXT;
+    s_client_length = 0u;
+    s_client_overflowed = false;
+}
+
+uint32_t console_client_dropped_bytes(void)
+{
+    return s_client_dropped;
+}
+
+void console_client_init(const console_client_ops_t *ops)
+{
+    s_client_ops = *ops;
+    s_client_dropped = 0u;
+    console_client_reset();
 }

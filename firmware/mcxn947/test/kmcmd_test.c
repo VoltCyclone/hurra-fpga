@@ -1,18 +1,19 @@
-// Host test for src/kmcmd.c -- the KMBox/MAKCU serial command parser.
+// Host test for src/kmcmd.c -- the MAKCU V4 command set (text KM_API and the
+// MAK_API binary opcodes).
 //
-// Like console_test.c this runs with no board attached, and for the same
-// reason: kmcmd.c is portable by construction (no MMIO, no TinyUSB, and
-// deliberately no injection_wire.h -- see kmcmd.h for why the last one
-// matters). The Makefile recipe for this target passes only -Isrc, so a
-// wire-header include creeping in breaks the build rather than the product.
+// kmcmd.c is portable by construction (no MMIO, no TinyUSB, no
+// injection_wire.h), and the Makefile recipe passes only -Isrc, so a wire
+// header creeping in breaks this build rather than the product.
 //
-// What is asserted here is the GRAMMAR and the REFUSALS, not the prose of any
-// reply. The grammar is a third-party contract -- existing KMBox/MAKCU host
-// tooling is the caller and cannot be changed to suit us -- so every accepted
-// spelling in these cases is one a real host is documented to send. The
-// refusals matter just as much: this device physically cannot express an
-// absolute cursor move or an axis lock, and a parser that accepted those
-// silently would report success for motion that never happens.
+// The reply BYTES are the contract here: MAKCU host software is the caller and
+// parses them, so every expectation is an exact byte string taken from the
+// official V4 documentation (makcu.com/api and /api/versions, V4.122 official):
+//   query      "<result>\r\n>>> "
+//   mutation   silent with echo off; "<line>\r\n>>> " with echo on
+//   error      "ERR\r\n>>> "
+//   version    "km.MAKCU\r\n>>> ", never echoed
+//   binary     DE AD LEN:u16 CMD PAYLOAD; SET accepted -> nothing;
+//              rejected -> DE AD 01 00 CMD FF
 
 #include <assert.h>
 #include <stdbool.h>
@@ -21,12 +22,7 @@
 
 #include "kmcmd.h"
 
-// --- the sink -----------------------------------------------------------------
-//
-// Stands in for the one-line adapter over inj_session that the integrator
-// wires up (kmcmd.h documents it). Records every emitted step so the tests can
-// assert on what actually reached the injection layer rather than on what the
-// parser said it would do.
+// --- the sink -------------------------------------------------------------------
 
 #define SINK_MAX 512
 
@@ -39,6 +35,7 @@ static uint32_t g_step_count;
 
 static uint32_t g_mask_writes[SINK_MAX];
 static uint32_t g_mask_hold[SINK_MAX];
+static uint32_t g_mask_time[SINK_MAX];
 static uint32_t g_mask_count;
 
 static uint32_t g_physical_masks[SINK_MAX];
@@ -48,25 +45,39 @@ static uint8_t g_abs_masks[SINK_MAX];
 static int16_t g_abs_values[SINK_MAX][KMCMD_PAD_CHANNELS];
 static uint32_t g_abs_count;
 static uint32_t g_abs_hold_ms;
-static uint32_t g_abs_hold_count;
 static bool g_abs_hold_active;
 
 static bool g_ready;
 static kmcmd_device_class_t g_device_class;
-// Number of further sink calls that will be refused. The sink is allowed to
-// refuse, exactly as the console's writer is: the FPGA has a one-deep command
-// queue, so "not now" is a normal answer and must not be retried in a spin.
-static uint32_t g_refuse_after;
+static uint32_t g_refuse_after;  // further sink calls accepted before "busy"
 
-static bool sink_relative(void *ctx, int16_t dx, int16_t dy, int16_t wheel, int16_t pan)
+static uint32_t g_now;
+static bool g_obs_valid;
+static kmcmd_observation_t g_obs;
+// When set, emitted motion shows up in the observation, as the PC would see it.
+static bool g_obs_follows;
+
+static bool sink_take(void)
 {
-    (void)ctx;
     if (g_refuse_after == 0u) {
         return false;
     }
     g_refuse_after--;
+    return true;
+}
+
+static bool sink_relative(void *ctx, int16_t dx, int16_t dy, int16_t wheel, int16_t pan)
+{
+    (void)ctx;
+    if (!sink_take()) {
+        return false;
+    }
     if (g_step_count < SINK_MAX) {
         g_steps[g_step_count++] = (step_t){dx, dy, wheel, pan};
+    }
+    if (g_obs_follows) {
+        g_obs.sum_x += dx;
+        g_obs.sum_y += dy;
     }
     return true;
 }
@@ -74,12 +85,12 @@ static bool sink_relative(void *ctx, int16_t dx, int16_t dy, int16_t wheel, int1
 static bool sink_buttons(void *ctx, uint32_t mask, uint32_t hold_ms)
 {
     (void)ctx;
-    if (g_refuse_after == 0u) {
+    if (!sink_take()) {
         return false;
     }
-    g_refuse_after--;
     if (g_mask_count < SINK_MAX) {
         g_mask_hold[g_mask_count] = hold_ms;
+        g_mask_time[g_mask_count] = g_now;
         g_mask_writes[g_mask_count++] = mask;
     }
     return true;
@@ -88,10 +99,49 @@ static bool sink_buttons(void *ctx, uint32_t mask, uint32_t hold_ms)
 static bool sink_physical_mask(void *ctx, uint32_t mask)
 {
     (void)ctx;
+    if (!sink_take()) {
+        return false;
+    }
     if (g_physical_count < SINK_MAX) {
         g_physical_masks[g_physical_count++] = mask;
     }
     return true;
+}
+
+static bool sink_absolute(void *ctx, uint8_t mask, const int16_t normalized[KMCMD_PAD_CHANNELS],
+                          bool expect_hold)
+{
+    (void)ctx;
+    if (expect_hold && !g_abs_hold_active) {
+        return false;
+    }
+    if (!sink_take()) {
+        return false;
+    }
+    if (g_abs_count < SINK_MAX) {
+        g_abs_masks[g_abs_count] = mask;
+        memcpy(g_abs_values[g_abs_count], normalized, sizeof(g_abs_values[0]));
+        g_abs_count++;
+    }
+    g_abs_hold_active = false;
+    return true;
+}
+
+static bool sink_absolute_hold(void *ctx, uint32_t ms)
+{
+    (void)ctx;
+    if (!sink_take()) {
+        return false;
+    }
+    g_abs_hold_ms = ms;
+    g_abs_hold_active = true;
+    return true;
+}
+
+static bool sink_absolute_hold_active(void *ctx)
+{
+    (void)ctx;
+    return g_abs_hold_active;
 }
 
 static bool sink_ready(void *ctx)
@@ -100,123 +150,117 @@ static bool sink_ready(void *ctx)
     return g_ready;
 }
 
-static bool g_abs_expect_hold[SINK_MAX];
-// The hold timer runs out between kmcmd reading it and the sink enqueueing.
-static bool g_abs_hold_expires_on_send;
-
-static bool sink_absolute(void *ctx, uint8_t mask, const int16_t normalized[KMCMD_PAD_CHANNELS],
-                          bool expect_hold)
-{
-    (void)ctx;
-    if (g_abs_hold_expires_on_send) {
-        g_abs_hold_active = false;
-        g_abs_hold_expires_on_send = false;
-    }
-    // As the session: a hold the caller counted on has already been released.
-    if (expect_hold && !g_abs_hold_active) {
-        return false;
-    }
-    if (g_refuse_after == 0u) {
-        return false;
-    }
-    g_refuse_after--;
-    if (g_abs_count < SINK_MAX) {
-        g_abs_masks[g_abs_count] = mask;
-        memcpy(g_abs_values[g_abs_count], normalized, sizeof(g_abs_values[0]));
-        g_abs_expect_hold[g_abs_count] = expect_hold;
-        g_abs_count++;
-    }
-    g_abs_hold_active = false;  // a new ABSOLUTE cancels the hold timer
-    return true;
-}
-
-static bool sink_absolute_hold(void *ctx, uint32_t ms)
-{
-    (void)ctx;
-    if (g_refuse_after == 0u) {
-        return false;
-    }
-    g_refuse_after--;
-    g_abs_hold_ms = ms;
-    g_abs_hold_count++;
-    g_abs_hold_active = true;
-    return true;
-}
-
-// The session's answer: armed until the timer runs out (a test clears the flag
-// to say it has) or a new ABSOLUTE cancels it.
-static bool sink_absolute_hold_active(void *ctx)
-{
-    (void)ctx;
-    return g_abs_hold_active;
-}
-
 static kmcmd_device_class_t sink_device_class(void *ctx)
 {
     (void)ctx;
     return g_device_class;
 }
 
-static char g_reply[KMCMD_REPLY_MAX];
+static bool sink_observe(void *ctx, kmcmd_observation_t *out)
+{
+    (void)ctx;
+    if (!g_obs_valid) {
+        return false;
+    }
+    *out = g_obs;
+    return true;
+}
+
+static uint32_t sink_millis(void *ctx)
+{
+    (void)ctx;
+    return g_now;
+}
+
+static const kmcmd_ops_t k_ops = {
+    .relative = sink_relative,
+    .buttons = sink_buttons,
+    .physical_mask = sink_physical_mask,
+    .absolute = sink_absolute,
+    .absolute_hold = sink_absolute_hold,
+    .absolute_hold_active = sink_absolute_hold_active,
+    .ready = sink_ready,
+    .device_class = sink_device_class,
+    .observe = sink_observe,
+    .millis = sink_millis,
+    .ctx = NULL,
+};
 
 static void setup(void)
 {
-    memset(g_steps, 0, sizeof(g_steps));
     g_step_count = 0u;
-    memset(g_mask_writes, 0, sizeof(g_mask_writes));
-    memset(g_mask_hold, 0, sizeof(g_mask_hold));
     g_mask_count = 0u;
-    memset(g_physical_masks, 0, sizeof(g_physical_masks));
     g_physical_count = 0u;
-    memset(g_abs_masks, 0, sizeof(g_abs_masks));
-    memset(g_abs_values, 0, sizeof(g_abs_values));
     g_abs_count = 0u;
     g_abs_hold_ms = 0u;
-    g_abs_hold_count = 0u;
     g_abs_hold_active = false;
-    g_abs_hold_expires_on_send = false;
     g_ready = true;
     g_device_class = KMCMD_DEVICE_MOUSE;
     g_refuse_after = 0xFFFFFFFFu;
-    memset(g_reply, 0, sizeof(g_reply));
-
-    const kmcmd_ops_t ops = {
-        .relative = sink_relative,
-        .buttons = sink_buttons,
-        .physical_mask = sink_physical_mask,
-        .absolute = sink_absolute,
-        .absolute_hold = sink_absolute_hold,
-        .absolute_hold_active = sink_absolute_hold_active,
-        .ready = sink_ready,
-        .device_class = sink_device_class,
-        .ctx = NULL,
-    };
-    kmcmd_init(&ops);
-    kmcmd_set_mode(KMCMD_MODE_MAKCU);
+    g_now = 1000u;
+    g_obs_valid = true;
+    memset(&g_obs, 0, sizeof(g_obs));
+    g_obs_follows = false;
+    kmcmd_init(&k_ops);
 }
 
-static kmcmd_verdict_t line(const char *text)
+// --- reply helpers ----------------------------------------------------------------
+
+static uint8_t g_out[KMCMD_REPLY_MAX];
+static uint32_t g_out_len;
+
+static void line(const char *text)
 {
-    memset(g_reply, 0, sizeof(g_reply));
-    return kmcmd_line(text, g_reply, sizeof(g_reply));
+    memset(g_out, 0xCC, sizeof(g_out));
+    g_out_len = kmcmd_line(text, g_out, sizeof(g_out));
 }
 
-static bool replied(const char *needle)
+static void frame(uint8_t cmd, const uint8_t *payload, uint32_t len)
 {
-    return strstr(g_reply, needle) != NULL;
+    memset(g_out, 0xCC, sizeof(g_out));
+    g_out_len = kmcmd_frame(cmd, payload, len, g_out, sizeof(g_out));
 }
 
-// Drain the whole pending budget, with a bound so a parser that never
-// finishes fails as a hang here rather than in the foreground loop.
-static uint32_t drain(void)
+static void expect_bytes(const void *bytes, uint32_t n)
+{
+    if (g_out_len != n || memcmp(g_out, bytes, n) != 0) {
+        fprintf(stderr, "expected %u bytes, got %u:", n, g_out_len);
+        for (uint32_t i = 0u; i < g_out_len; ++i) {
+            fprintf(stderr, " %02X", g_out[i]);
+        }
+        fprintf(stderr, "\n");
+        assert(false);
+    }
+}
+
+static void expect(const char *text)
+{
+    expect_bytes(text, (uint32_t)strlen(text));
+}
+
+static void expect_line(const char *cmd, const char *reply)
+{
+    line(cmd);
+    expect(reply);
+}
+
+#define EXPECT_FRAME(cmd, payload, len, ...)                \
+    do {                                                    \
+        static const uint8_t want_[] = {__VA_ARGS__};       \
+        frame((cmd), (payload), (len));                     \
+        expect_bytes(want_, (uint32_t)sizeof(want_));       \
+    } while (0)
+
+// Run the step loop until nothing is pending, one millisecond per step.
+static void drain(void)
 {
     uint32_t iterations = 0u;
-    while (kmcmd_pending() && iterations < 4096u) {
+    while (kmcmd_pending() && iterations < 100000u) {
         (void)kmcmd_step();
+        g_now++;
         iterations++;
     }
     assert(!kmcmd_pending());
-    return iterations;
 }
 
 static int32_t total_dx(void)
@@ -237,1284 +281,760 @@ static int32_t total_dy(void)
     return sum;
 }
 
-// --- before anything is wired -------------------------------------------------
+// --- before init -------------------------------------------------------------------
 
-// The console lives in the image and is reachable before the injection session
-// is brought up, so an operator can enable this parser before kmcmd_init() has
-// ever run. Every default therefore has to be correct as ZERO-INITIALISED BSS,
-// not merely after init. This case must run before any other -- it is the only
-// point at which the pre-init state is observable.
-//
-// The subtle one is the echo flag. Pre-init every SETTER refuses with `nosink`,
-// and a refusal is audible whatever echo says, so the ACK branch looks
-// unreachable. A bare GETTER is the exception: a query needs no link and so
-// takes the reply path, which means a `true`-by-default flag stored as `s_echo`
-// would read false here and answer a MAKCU host with silence -- and a MAKCU
-// host waits for `>>>`. The flag is therefore stored inverted.
+// The client port is fed only after init, but zero BSS must already be the
+// client-facing default: MAKCU framing, echo off.
 static void test_defaults_are_correct_before_init(void)
 {
-    char reply[KMCMD_REPLY_MAX];
+    assert(kmcmd_mode() == KMCMD_MODE_MAKCU);
+    assert(!kmcmd_echo());
+    assert(kmcmd_baud() == KMCMD_BAUD_DEFAULT);
+    expect_line("km.version()", "km.MAKCU\r\n>>> ");
+    // Nothing is wired, so a setter is refused -- audibly.
+    expect_line("km.move(1,1)", "ERR\r\n>>> ");
+    assert(strcmp(kmcmd_last_refusal(), "nosink") == 0);
+}
 
-    // Mode zero must be OFF, so an unwired parser cannot swallow console lines.
-    assert(kmcmd_mode() == KMCMD_MODE_OFF);
-    memset(reply, 0, sizeof(reply));
-    assert(kmcmd_line("km.move(1,1)", reply, sizeof(reply)) == KMCMD_NOT_MINE);
+// --- text framing -----------------------------------------------------------------
 
-    kmcmd_set_mode(KMCMD_MODE_MAKCU);
+static void test_version_probe(void)
+{
+    setup();
+    expect_line("km.version()", "km.MAKCU\r\n>>> ");
+    // The V4.039+ tolerant parser: blanks, the py-lib's `#id` tag, no prefix.
+    expect_line("  km.version()  ", "km.MAKCU\r\n>>> ");
+    expect_line("km.version()#7", "km.MAKCU\r\n>>> ");
+    expect_line(".version()", "km.MAKCU\r\n>>> ");
+    expect_line("version()", "km.MAKCU\r\n>>> ");
+    // Never echoed, even with echo on.
+    expect_line("km.echo(1)", "km.echo(1)\r\n>>> ");
+    expect_line("km.version()", "km.MAKCU\r\n>>> ");
+}
 
-    // Switched on but with nothing bound: the refusal must still be audible.
-    memset(reply, 0, sizeof(reply));
-    assert(kmcmd_line("km.move(1,1)", reply, sizeof(reply)) == KMCMD_HANDLED);
-    assert(strstr(reply, "!") != NULL);
+static void test_queries_answer_result_then_prompt(void)
+{
+    setup();
+    expect_line("km.left()", "0\r\n>>> ");
+    expect_line("km.echo()", "0\r\n>>> ");
+    expect_line("km.api_version()", "1\r\n>>> ");
+    expect_line("km.moving()", "0\r\n>>> ");
+    expect_line("km.autorelease()", "0\r\n>>> ");
+    expect_line("km.buttons()", "0\r\n>>> ");
+    expect_line("km.baud()", "115200\r\n>>> ");
+    expect_line("km.screen()", "km.screen(1920,1080)\r\n>>> ");
+    expect_line("km.getpos()", "km.getpos(960,540)\r\n>>> ");
+}
 
-    memset(reply, 0, sizeof(reply));
-    assert(kmcmd_line("km.version()", reply, sizeof(reply)) == KMCMD_HANDLED);
-    assert(strstr(reply, ">>>") != NULL);
+static void test_mutations_are_silent_with_echo_off(void)
+{
+    setup();
+    expect_line("km.move(10,-3)", "");
+    expect_line("km.left(1)", "");
+    expect_line("km.left(0)", "");
+    expect_line("km.wheel(-1)", "");
+    expect_line("km.heartbeat()", "");
+    drain();
+    assert(total_dx() == 10 && total_dy() == -3);
+}
 
-    // The getter. Silence here is a hung host, not a quiet one.
-    memset(reply, 0, sizeof(reply));
-    assert(kmcmd_line("km.left()", reply, sizeof(reply)) == KMCMD_HANDLED);
-    assert(strstr(reply, ">>>") != NULL);
+static void test_echo_on_echoes_the_line(void)
+{
+    setup();
+    // The command that turns echo on is itself answered with echo on.
+    expect_line("km.echo(1)", "km.echo(1)\r\n>>> ");
+    expect_line("km.move(10,-3)", "km.move(10,-3)\r\n>>> ");
+    expect_line("km.left()", "km.left()\r\n0\r\n>>> ");
+    expect_line("km.bogus()", "km.bogus()\r\nERR\r\n>>> ");
+    // Echo is of the line as received, less outer blanks.
+    expect_line("  km.move(1,1)#3 ", "km.move(1,1)#3\r\n>>> ");
+    expect_line("km.echo()", "km.echo()\r\n1\r\n>>> ");
+    // Turning it off is silent, as every mutation now is.
+    expect_line("km.echo(0)", "");
+    expect_line("km.move(1,1)", "");
+    expect_line("km.echo(2)", "ERR\r\n>>> ");
+}
 
-    // And a click is refused while no sink is bound.
-    memset(reply, 0, sizeof(reply));
-    assert(kmcmd_line("km.click(1,1,50)", reply, sizeof(reply)) == KMCMD_HANDLED);
-    assert(strstr(reply, "!") != NULL);
-
+static void test_errors_are_err(void)
+{
+    setup();
+    expect_line("km.bogus()", "ERR\r\n>>> ");
+    expect_line("garbage", "ERR\r\n>>> ");
+    expect_line("km.move", "ERR\r\n>>> ");
+    expect_line("km.move(1)", "ERR\r\n>>> ");
+    expect_line("km.move(40000,0)", "ERR\r\n>>> ");
+    expect_line("km.move(1,x2)", "ERR\r\n>>> ");
+    expect_line("km.left(3)", "ERR\r\n>>> ");
+    // Unsupported on this hardware: answered as the spec says a device
+    // without the capability does.
+    const char *const unsupported[] = {
+        "km.down(4)",       "km.up(4)",          "km.init()",
+        "km.press(4)",      "km.string(\"hi\")", "km.isdown(4)",
+        "km.multidown(4,5)", "km.multiup(4,5)",  "km.multipress(4,5)",
+        "km.mask(4,1)",     "km.remap(4,5)",     "km.keys(1)",
+        "km.controller_state()", "km.controller(1)", "km.controller_mask(1,1)",
+        "km.controller_physical()", "km.controller_clear()", "km.controller_axes()",
+        "km.controller_buttons()", "km.device()", "km.serial()",
+        "km.info()",        "km.help()",         "km.catch_ml()",
+        "km.flick(1,1)",    "km.turbo(1,500)",   "km.stream(keyboard)",
+        "km.stream(controller,1)", "km.move_mask(1,0,0,0)", "km.wheel_mask(0,1)",
+        "km.lock_mx(1)",    "km.lock_mw-(1)",
+    };
+    for (uint32_t i = 0u; i < sizeof(unsupported) / sizeof(unsupported[0]); ++i) {
+        expect_line(unsupported[i], "ERR\r\n>>> ");
+    }
     assert(!kmcmd_pending());
-    assert(!kmcmd_step());
 }
 
-// --- what is and is not ours --------------------------------------------------
-
-// The console still has to work. A line that is not a km command must fall
-// through untouched so `stats` keeps reaching its own handler.
-static void test_non_km_lines_fall_through(void)
+static void test_blank_lines_get_no_reply(void)
 {
     setup();
-    assert(line("stats") == KMCMD_NOT_MINE);
-    assert(line("help") == KMCMD_NOT_MINE);
-    assert(line("") == KMCMD_NOT_MINE);
-    assert(line("cpu1halt") == KMCMD_NOT_MINE);
-    // Looks like a call but is not a name we know: not ours either, so the
-    // console can give its own "unknown command" answer.
-    assert(line("frobnicate(1)") == KMCMD_NOT_MINE);
-    assert(g_step_count == 0u);
+    expect_line("", "");
+    expect_line("   ", "");
+    expect_line(")", "");
+    assert(kmcmd_accepted() == 0u && kmcmd_refused() == 0u);
 }
 
-// MAKCU documents the `km.` prefix as optional on input ("commands sent to the
-// device begin with a dot and close with a parenthesis -- the km. prefix is
-// optional"); every KMBox host library sends it. Accepting both is what makes
-// one parser serve both.
-static void test_prefix_is_optional(void)
+static void test_tolerant_parser(void)
 {
     setup();
-    assert(line("km.move(3,4)") == KMCMD_HANDLED);
-    assert(drain() > 0u);
-    assert(total_dx() == 3 && total_dy() == 4);
-
-    setup();
-    assert(line("move(3,4)") == KMCMD_HANDLED);
+    expect_line("km.left(1))#12", "");  // junk after ')'
+    expect_line("km.move(5,6", "");     // missing ')'
+    expect_line("km.move(1.9,-2.5)", "");  // decimals truncate
+    expect_line("move(3,4)", "");
+    expect_line("km.move(1,1,)", "");   // trailing comma
+    // Extra path parameters are accepted and the displacement is exact.
+    expect_line("km.move(100,50,8,40,25,80,10)", "");
     drain();
-    assert(total_dx() == 3 && total_dy() == 4);
-
-    // MAKCU's own example is `.move(1,1,)` -- leading dot, trailing comma.
-    setup();
-    assert(line(".move(1,1,)") == KMCMD_HANDLED);
-    drain();
-    assert(total_dx() == 1 && total_dy() == 1);
+    assert(total_dx() == 5 + 1 + 3 + 1 + 100);
+    assert(total_dy() == 6 - 2 + 4 + 1 + 50);
+    assert(g_mask_count == 1u && g_mask_writes[0] == KMCMD_BUTTON_LEFT);
 }
 
-// A km.-prefixed name we do not know is unambiguously meant for us, so it must
-// be refused here rather than handed back to the console to call "unknown
-// command". The distinction matters to a host: one means "wrong device", the
-// other means "this device, unsupported command".
-static void test_unknown_km_command_is_refused_not_passed_on(void)
+static void test_kmbox_and_off_modes(void)
 {
     setup();
-    assert(line("km.nosuchthing(1)") == KMCMD_HANDLED);
-    assert(replied("!"));
-    assert(kmcmd_refused() == 1u);
+    kmcmd_set_mode(KMCMD_MODE_KMBOX);
+    expect_line("km.left()", "0\r\n");
+    expect_line("km.move(1,1)", "");
+    expect_line("km.bogus()", "ERR\r\n");
+    expect_line("km.echo(1)", "");  // no echo framing in kmbox mode
+    expect_line("km.move(1,1)", "");
+    kmcmd_set_mode(KMCMD_MODE_OFF);
+    expect_line("km.version()", "");
 }
 
-static void test_whitespace_and_signs(void)
+static void test_reply_is_bounded(void)
 {
     setup();
-    // MAKCU's documented sample has a space after the comma.
-    assert(line("km.move(10, -5)") == KMCMD_HANDLED);
-    drain();
-    assert(total_dx() == 10 && total_dy() == -5);
-
-    setup();
-    assert(line("  km.move( +7 , -8 )  ") == KMCMD_HANDLED);
-    drain();
-    assert(total_dx() == 7 && total_dy() == -8);
+    expect_line("km.echo(1)", "km.echo(1)\r\n>>> ");
+    uint8_t small[8];
+    memset(small, 0xCC, sizeof(small));
+    const uint32_t n = kmcmd_line("km.screen()", small, 5u);
+    assert(n == 5u);
+    assert(memcmp(small, "km.sc", 5u) == 0);
+    assert(small[5] == 0xCC);
 }
 
-static void test_malformed_lines_are_refused(void)
+// --- buttons --------------------------------------------------------------------
+
+static void test_button_query_reports_ownership(void)
 {
     setup();
-    assert(line("km.move(1") == KMCMD_HANDLED);  // unterminated
-    assert(replied("!"));
-    assert(g_step_count == 0u);
-
-    setup();
-    assert(line("km.move(1,x)") == KMCMD_HANDLED);  // non-numeric argument
-    assert(replied("!"));
-    assert(g_step_count == 0u);
-
-    setup();
-    assert(line("km.move()") == KMCMD_HANDLED);  // move needs two arguments
-    assert(replied("!"));
-    assert(g_step_count == 0u);
+    // 0: nothing.
+    expect_line("km.left()", "0\r\n>>> ");
+    // 1: the forwarded report shows it and software does not hold it.
+    g_obs.buttons = 0x01u;
+    expect_line("km.left()", "1\r\n>>> ");
+    expect_line("km.right()", "0\r\n>>> ");
+    // 3: physical down, and software has just asked for it too.
+    expect_line("km.left(1)", "");
+    expect_line("km.left()", "3\r\n>>> ");
+    // Once the press is on the wire the PC sees the OR, and the physical bit
+    // is no longer visible under the injected one: 2.
+    drain();
+    expect_line("km.left()", "2\r\n>>> ");
+    // 2 alone: injected, no physical.
+    g_obs.buttons = 0x02u;
+    expect_line("km.right(1)", "");
+    drain();
+    expect_line("km.right()", "2\r\n>>> ");
+    // ms1/ms2 are side1/side2.
+    g_obs.buttons = 0x08u;
+    expect_line("km.ms1()", "1\r\n>>> ");
+    expect_line("km.side1()", "1\r\n>>> ");
+    expect_line("km.ms2(1)", "");
+    expect_line("km.side2()", "2\r\n>>> ");
+    // A button the host has masked is invisible (the tap is after the mask).
+    g_obs.buttons = 0x00u;
+    expect_line("km.middle_mask(1)", "");
+    drain();
+    expect_line("km.middle()", "0\r\n>>> ");
+    // Without telemetry, physical reads released.
+    g_obs_valid = false;
+    expect_line("km.left()", "2\r\n>>> ");
 }
 
-// --- movement -----------------------------------------------------------------
+static void test_button_changes_wait_for_a_free_slot(void)
+{
+    setup();
+    g_refuse_after = 0u;  // the FPGA's one-deep queue is busy
+    expect_line("km.left(1)", "");  // still accepted: state, sent when free
+    (void)kmcmd_step();
+    assert(g_mask_count == 0u && kmcmd_pending());
+    g_refuse_after = 0xFFFFFFFFu;
+    drain();
+    assert(g_mask_count == 1u && g_mask_writes[0] == KMCMD_BUTTON_LEFT && g_mask_hold[0] == 0u);
+    // Silent release (2): forget the press without sending a release.
+    expect_line("km.left(2)", "");
+    drain();
+    assert(g_mask_count == 1u);
+}
 
-// The whole point. km.move(dx,dy) is a one-shot displacement, and the mapped
-// X/Y field is int8 with logical range +/-127 (inj_session.c boot_mouse_entries),
-// so a 300-count move cannot ride on one report -- the engine would reject the
-// field on overflow and pass the report through unmodified, losing the move
-// silently. It has to arrive as several bounded steps that sum to the request.
+static void test_click_count_and_hold(void)
+{
+    setup();
+    // count 3, hold 100: presses 200 ms apart (hold then an equal gap), each
+    // released by the engine after its hold.
+    expect_line("km.click(1,3,100)", "");
+    drain();
+    assert(g_mask_count == 3u);
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        assert(g_mask_writes[i] == KMCMD_BUTTON_LEFT);
+        assert(g_mask_hold[i] == 100u);
+        assert(g_mask_time[i] == 1000u + 200u * i);
+    }
+    // Default hold is random 35..75 ms.
+    setup();
+    expect_line("km.click(2)", "");
+    drain();
+    assert(g_mask_count == 1u && g_mask_writes[0] == KMCMD_BUTTON_RIGHT);
+    assert(g_mask_hold[0] >= 35u && g_mask_hold[0] <= 75u);
+    // count without hold: random hold each, gap equal to it.
+    setup();
+    expect_line("km.click(3,2)", "");
+    drain();
+    assert(g_mask_count == 2u);
+    assert(g_mask_time[1] - g_mask_time[0] == 2u * g_mask_hold[0]);
+    // Ranges: button 1..5, count 1..255, hold 1..5000.
+    setup();
+    expect_line("km.click(1,255,5000)", "");
+    expect_line("km.click(0)", "ERR\r\n>>> ");
+    expect_line("km.click(6)", "ERR\r\n>>> ");
+    expect_line("km.click(1,0)", "ERR\r\n>>> ");
+    expect_line("km.click(1,256)", "ERR\r\n>>> ");
+    expect_line("km.click(1,1,0)", "ERR\r\n>>> ");
+    expect_line("km.click(1,1,5001)", "ERR\r\n>>> ");
+    expect_line("km.click()", "ERR\r\n>>> ");
+}
+
+static void test_click_on_a_held_button_restores_it(void)
+{
+    setup();
+    expect_line("km.left(1)", "");
+    drain();
+    expect_line("km.click(1,1,50)", "");
+    drain();
+    // The press carries the held mask; the engine restores it after the hold,
+    // so the mirror never owes a release.
+    assert(g_mask_count == 2u && g_mask_writes[1] == KMCMD_BUTTON_LEFT && g_mask_hold[1] == 50u);
+    expect_line("km.left(0)", "");
+    drain();
+    assert(g_mask_count == 3u && g_mask_writes[2] == 0u);
+}
+
+static void test_masks_and_locks(void)
+{
+    setup();
+    expect_line("km.left_mask(1)", "");
+    expect_line("km.lock_ml()", "1\r\n>>> ");
+    expect_line("km.left_mask()", "1\r\n>>> ");
+    expect_line("km.lock_ms2(1)", "");
+    drain();
+    assert(g_physical_count >= 1u);
+    assert(g_physical_masks[g_physical_count - 1u] == (KMCMD_BUTTON_LEFT | KMCMD_BUTTON_SIDE2));
+    expect_line("km.lock_ml(0)", "");
+    expect_line("km.side2_mask(0)", "");
+    drain();
+    assert(g_physical_masks[g_physical_count - 1u] == 0u);
+    expect_line("km.left_mask(2)", "ERR\r\n>>> ");
+    // No axis mask in the FPGA: reading one says unlocked, clearing one is
+    // what it already is, setting one is ERR.
+    expect_line("km.lock_mx()", "0\r\n>>> ");
+    expect_line("km.lock_my+(0)", "");
+    expect_line("km.lock_mx(1)", "ERR\r\n>>> ");
+    expect_line("km.move_mask(0,0,0,0)", "");
+    expect_line("km.wheel_mask(0,0)", "");
+    expect_line("km.move_mask(0,0,0,1)", "ERR\r\n>>> ");
+}
+
+// --- streams --------------------------------------------------------------------
+
+static void test_buttons_stream(void)
+{
+    uint8_t ev[64];
+    setup();
+    expect_line("km.buttons(1)", "");
+    expect_line("km.buttons()", "1\r\n>>> ");
+    g_obs.buttons = 0x01u;
+    (void)kmcmd_step();
+    assert(kmcmd_take_events(ev, sizeof(ev)) == 6u);
+    assert(memcmp(ev, "km.\x01\r\n", 6u) == 0);
+    (void)kmcmd_step();
+    assert(kmcmd_take_events(ev, sizeof(ev)) == 0u);  // only changes
+    g_obs.buttons = 0x00u;
+    (void)kmcmd_step();
+    assert(kmcmd_take_events(ev, sizeof(ev)) == 6u);
+    assert(memcmp(ev, "km.\x00\r\n", 6u) == 0);
+    // Mode 3: the bare mask byte. The period argument is accepted.
+    expect_line("km.buttons(3,10)", "");
+    g_obs.buttons = 0x12u;
+    (void)kmcmd_step();
+    assert(kmcmd_take_events(ev, sizeof(ev)) == 1u && ev[0] == 0x12u);
+    expect_line("km.buttons(0)", "");
+    g_obs.buttons = 0x00u;
+    (void)kmcmd_step();
+    assert(kmcmd_take_events(ev, sizeof(ev)) == 0u);
+    expect_line("km.buttons(4)", "ERR\r\n>>> ");
+}
+
+static void test_binary_input_stream(void)
+{
+    uint8_t ev[64];
+    setup();
+    static const uint8_t on[] = {1u, 1u};
+    frame(KMCMD_OP_INPUT_STREAM, on, 2u);
+    expect_bytes("", 0u);
+    static const uint8_t kind[] = {1u};
+    EXPECT_FRAME(KMCMD_OP_INPUT_STREAM, kind, 1u, 0xDE, 0xAD, 0x01, 0x00, 0x52, 0x01);
+    g_obs.buttons = 0x05u;
+    (void)kmcmd_step();
+    static const uint8_t want[] = {0xDE, 0xAD, 0x03, 0x00, 0x53, 0x01, 0x00, 0x01,
+                                   0xDE, 0xAD, 0x03, 0x00, 0x53, 0x01, 0x02, 0x01};
+    assert(kmcmd_take_events(ev, sizeof(ev)) == sizeof(want));
+    assert(memcmp(ev, want, sizeof(want)) == 0);
+    // Keyboard and controller kinds: no such input here.
+    static const uint8_t kbd[] = {2u, 1u};
+    EXPECT_FRAME(KMCMD_OP_INPUT_STREAM, kbd, 2u, 0xDE, 0xAD, 0x01, 0x00, 0x52, 0xFF);
+    // km.stream(mouse) is the same stream.
+    expect_line("km.stream(mouse)", "1\r\n>>> ");
+    expect_line("km.stream(mouse,0)", "");
+    EXPECT_FRAME(KMCMD_OP_BUTTONS, NULL, 0u, 0xDE, 0xAD, 0x01, 0x00, 0x10, 0x00);
+}
+
+// --- motion -----------------------------------------------------------------------
+
 static void test_large_move_is_split_and_sums_exactly(void)
 {
     setup();
-    assert(line("km.move(300,-450)") == KMCMD_HANDLED);
-    assert(kmcmd_pending());
+    expect_line("km.move(300,-450)", "");
+    expect_line("km.moving()", "1\r\n>>> ");
     drain();
-
-    assert(g_step_count > 1u);
-    assert(total_dx() == 300);
-    assert(total_dy() == -450);
+    assert(total_dx() == 300 && total_dy() == -450);
     for (uint32_t i = 0u; i < g_step_count; ++i) {
-        const int16_t dx = g_steps[i].dx;
-        const int16_t dy = g_steps[i].dy;
-        assert(dx <= (int16_t)KMCMD_STEP_MAX && dx >= -(int16_t)KMCMD_STEP_MAX);
-        assert(dy <= (int16_t)KMCMD_STEP_MAX && dy >= -(int16_t)KMCMD_STEP_MAX);
+        assert(g_steps[i].dx <= KMCMD_STEP_MAX && g_steps[i].dx >= -KMCMD_STEP_MAX);
+        assert(g_steps[i].dy <= KMCMD_STEP_MAX && g_steps[i].dy >= -KMCMD_STEP_MAX);
     }
-}
-
-// Motion needs `relative`. A sink with buttons but no relative used to pass
-// motion_blocked(), which only refused when ALL THREE ops were absent, so the
-// host got an ACK for a budget kmcmd_step() would never drain.
-static void test_move_is_refused_when_only_buttons_are_wired(void)
-{
-    char reply[KMCMD_REPLY_MAX];
-    const kmcmd_ops_t buttons_only = {
-        .relative = NULL,
-        .buttons = sink_buttons,
-        .physical_mask = NULL,
-        .ready = sink_ready,
-        .ctx = NULL,
-    };
-
-    kmcmd_init(&buttons_only);
-    kmcmd_set_mode(KMCMD_MODE_MAKCU);
-    kmcmd_set_link(true);
-
-    memset(reply, 0, sizeof(reply));
-    assert(kmcmd_line("km.move(10,10)", reply, sizeof(reply)) == KMCMD_HANDLED);
-    assert(strstr(reply, "!") != NULL);
-    assert(kmcmd_pending_counts() == 0u);
-}
-
-// A keyboard or a pad on TARGET: every mouse command is refused as `nomouse`,
-// and that beats `notready` -- waiting will not make a keyboard a mouse. Nothing
-// is queued, so no budget survives to land later.
-static void test_mouse_commands_are_refused_on_a_device_with_no_mouse(void)
-{
-    setup();
-    g_device_class = KMCMD_DEVICE_NONE;
-    g_ready = false;
-
-    const char *commands[] = {
-        "km.move(10,10)", "km.wheel(1)", "km.left(1)", "km.click(1)", "km.lock_ml(1)",
-    };
-    for (size_t i = 0u; i < sizeof(commands) / sizeof(commands[0]); ++i) {
-        assert(line(commands[i]) == KMCMD_HANDLED);
-        assert(replied("nomouse"));
-    }
-    assert(kmcmd_pending_counts() == 0u);
+    expect_line("km.moving()", "0\r\n>>> ");
+    // move_now is the same displacement.
+    expect_line("km.move_now(7,8)", "");
     drain();
-    assert(g_step_count == 0u && g_mask_count == 0u && g_physical_count == 0u);
+    assert(total_dx() == 307 && total_dy() == -442);
 }
 
-// An unwired op still says `nosink`: that is a build problem, and the more
-// specific answer.
-static void test_nosink_beats_nomouse(void)
-{
-    char reply[KMCMD_REPLY_MAX];
-    const kmcmd_ops_t buttons_only = {
-        .buttons = sink_buttons,
-        .ready = sink_ready,
-        .device_class = sink_device_class,
-    };
-    g_device_class = KMCMD_DEVICE_NONE;
-    kmcmd_init(&buttons_only);
-    kmcmd_set_mode(KMCMD_MODE_MAKCU);
-    memset(reply, 0, sizeof(reply));
-    assert(kmcmd_line("km.move(10,10)", reply, sizeof(reply)) == KMCMD_HANDLED);
-    assert(strstr(reply, "nosink") != NULL);
-    g_device_class = KMCMD_DEVICE_MOUSE;
-}
-
-// kmcmd_pending() answers yes/no, which cannot distinguish a budget that is
-// draining from one that is not draining at all. The magnitude can, so stats
-// reports it.
-static void test_pending_counts_tracks_the_undrained_budget(void)
-{
-    setup();
-    assert(kmcmd_pending_counts() == 0u);
-
-    line("km.move(300,-450)");
-    assert(kmcmd_pending_counts() == 750u);
-
-    (void)kmcmd_step();
-    assert(kmcmd_pending_counts() < 750u);
-
-    drain();
-    assert(kmcmd_pending_counts() == 0u);
-
-    // Every axis contributes, or a stalled wheel would read as an idle link.
-    line("km.wheel(7)");
-    assert(kmcmd_pending_counts() == 7u);
-}
-
-// One step per call, never a loop that empties the budget in one go. The
-// foreground loop also runs link_poll() and ERR051588 recovery; a drain that
-// ran to completion inside one call would starve them for the length of the
-// move. Same argument console.c makes for bounding console_flood_step().
-static void test_step_emits_at_most_one_relative_per_call(void)
-{
-    setup();
-    line("km.move(300,0)");
-    (void)kmcmd_step();
-    assert(g_step_count == 1u);
-    (void)kmcmd_step();
-    assert(g_step_count == 2u);
-}
-
-// A small move fits in one report and must not be split -- splitting it would
-// turn a 5-count flick into several, each on a different report.
-static void test_small_move_is_one_step(void)
-{
-    setup();
-    line("km.move(5,-5)");
-    assert(kmcmd_step());
-    assert(g_step_count == 1u);
-    assert(g_steps[0].dx == 5 && g_steps[0].dy == -5);
-    assert(!kmcmd_pending());
-}
-
-// MAKCU's move() takes an optional segment count (default 1, ceiling 512).
-// We honour it as a *minimum* number of steps: it can only ever subdivide
-// further, never coarsen past the field bound the split exists to respect.
 static void test_segments_subdivide(void)
 {
     setup();
-    line("km.move(40,0,8)");
+    expect_line("km.move(64,0,8)", "");
     drain();
-    assert(g_step_count >= 8u);
-    assert(total_dx() == 40);
+    assert(g_step_count == 8u && total_dx() == 64);
+}
 
-    // Not an exact multiple: rounding the step up drained 65 in 33 steps.
+static void test_wheel_is_one_notch_per_step(void)
+{
     setup();
-    line("km.move(65,0,64)");
+    expect_line("km.wheel(3)", "");
+    expect_line("km.pan(-2)", "");  // kept: this device has the axis
     drain();
-    assert(g_step_count >= 64u);
-    assert(total_dx() == 65);
-
-    // Shorter than its segment count: one unit per step, not one jump.
-    setup();
-    line("km.move(10,0,64)");
-    drain();
-    assert(g_step_count == 10u);
-    assert(total_dx() == 10);
-}
-
-// Bezier control points are accepted (a real MAKCU host sends them) but the
-// path is not curved: we have no cursor position to curve around, and the
-// contract has no way to express one. Accepting the arguments and walking a
-// straight line is the honest reading -- the displacement is exactly right and
-// only the shape of the path differs, which nothing downstream can observe.
-static void test_bezier_arguments_are_accepted_as_a_straight_line(void)
-{
-    setup();
-    assert(line("km.move(100,50,8,40,25,80,10)") == KMCMD_HANDLED);
-    drain();
-    assert(total_dx() == 100);
-    assert(total_dy() == 50);
-}
-
-// Constraint that cannot be engineered around: the wire has RELATIVE (additive)
-// and PHYSICAL_MASK (buttons only, per protocol/report_injection_wire.json).
-// There is no motion mask and no absolute-position command, and nothing on this
-// link ever reports where the cursor is -- so moveto() and getpos() are not
-// approximable. They must fail loudly.
-static void test_absolute_move_is_refused(void)
-{
-    setup();
-    assert(line("km.moveto(640,360)") == KMCMD_HANDLED);
-    assert(replied("!"));
-    assert(g_step_count == 0u);
-    assert(!kmcmd_pending());
-    assert(kmcmd_refused() == 1u);
-
-    setup();
-    assert(line("km.getpos()") == KMCMD_HANDLED);
-    assert(replied("!"));
-}
-
-// --- the ready gate -----------------------------------------------------------
-
-// gateware.py's command_fresh gates every RELATIVE on
-// link_ready & session_active & map_store.active_valid & matching generation.
-// Queueing motion before a map is committed would be motion that is silently
-// dropped by the FPGA, so the refusal has to happen here where a host can see
-// it.
-static void test_motion_before_the_map_is_committed_is_refused(void)
-{
-    setup();
-    g_ready = false;
-    assert(line("km.move(10,10)") == KMCMD_HANDLED);
-    assert(replied("!"));
-    assert(!kmcmd_pending());
-    assert(g_step_count == 0u);
-
-    // And it works again once the session is up, without needing a re-init.
-    g_ready = true;
-    assert(line("km.move(10,10)") == KMCMD_HANDLED);
-    drain();
-    assert(total_dx() == 10);
-}
-
-// A sink that says "not now" is normal -- the FPGA's command queue is one deep.
-// The budget must survive so the move completes on later calls, and the step
-// must not spin.
-static void test_a_refusing_sink_does_not_lose_the_budget(void)
-{
-    setup();
-    line("km.move(100,0)");
-    g_refuse_after = 0u;
-    assert(!kmcmd_step());
-    assert(g_step_count == 0u);
-    assert(kmcmd_pending());
-    assert(kmcmd_dropped() == 1u);
-
-    g_refuse_after = 0xFFFFFFFFu;
-    drain();
-    assert(total_dx() == 100);
-}
-
-// A link that drops takes the FPGA's session and RX window with it, so every
-// queued count is void. Carrying it over would replay a stale move into a
-// fresh session.
-static void test_link_loss_discards_the_budget(void)
-{
-    setup();
-    line("km.move(400,400)");
-    assert(kmcmd_pending());
-    kmcmd_set_link(false);
-    assert(!kmcmd_pending());
-    assert(g_step_count == 0u);
-}
-
-// --- buttons ------------------------------------------------------------------
-
-// The form every KMBox host library sends: km.left(1) down, km.left(0) up.
-static void test_button_state_commands(void)
-{
-    setup();
-    assert(line("km.left(1)") == KMCMD_HANDLED);
-    assert(g_mask_count == 1u);
-    assert(g_mask_writes[0] == KMCMD_BUTTON_LEFT);
-
-    assert(line("km.right(1)") == KMCMD_HANDLED);
-    assert(g_mask_count == 2u);
-    // The mask is state, not an event: pressing right while left is held must
-    // leave left held.
-    assert(g_mask_writes[1] == (KMCMD_BUTTON_LEFT | KMCMD_BUTTON_RIGHT));
-
-    assert(line("km.left(0)") == KMCMD_HANDLED);
-    assert(g_mask_writes[2] == KMCMD_BUTTON_RIGHT);
-
-    assert(line("km.middle(1)") == KMCMD_HANDLED);
-    assert(g_mask_writes[3] == (KMCMD_BUTTON_RIGHT | KMCMD_BUTTON_MIDDLE));
-
-    assert(line("km.side1(1)") == KMCMD_HANDLED);
-    assert(line("km.side2(1)") == KMCMD_HANDLED);
-    assert(g_mask_writes[5] ==
-           (KMCMD_BUTTON_RIGHT | KMCMD_BUTTON_MIDDLE | KMCMD_BUTTON_SIDE1 | KMCMD_BUTTON_SIDE2));
-}
-
-// A setter that leaves the mask as it is is acknowledged but sends no frame:
-// the engine could only ack it with a redundant report.
-static void test_unchanged_button_state_is_acked_without_a_frame(void)
-{
-    setup();
-    assert(line("km.left(0)") == KMCMD_HANDLED);  // already released
-    assert(g_mask_count == 0u);
-    assert(strstr(g_reply, "(!") == NULL);
-
-    line("km.left(1)");
-    assert(g_mask_count == 1u);
-    assert(line("km.left(1)") == KMCMD_HANDLED);  // already pressed
-    assert(g_mask_count == 1u);
-    assert(strstr(g_reply, "(!") == NULL);
-}
-
-static void test_unchanged_button_lock_is_acked_without_a_frame(void)
-{
-    setup();
-    assert(line("km.lock_ml(0)") == KMCMD_HANDLED);  // never locked
-    assert(g_physical_count == 0u);
-    assert(strstr(g_reply, "(!") == NULL);
-
-    line("km.lock_ml(1)");
-    assert(g_physical_count == 1u);
-    assert(line("km.lock_ml(1)") == KMCMD_HANDLED);
-    assert(g_physical_count == 1u);
-    assert(strstr(g_reply, "(!") == NULL);
-}
-
-// MAKCU documents state 2 as "silent_release": zero the state without emitting
-// a frame. Our equivalent is to clear the bit locally and send nothing, so the
-// next real report carries the change.
-static void test_silent_release_does_not_emit(void)
-{
-    setup();
-    line("km.left(1)");
-    const uint32_t before = g_mask_count;
-    assert(line("km.left(2)") == KMCMD_HANDLED);
-    assert(g_mask_count == before);
-    // But the state really did clear: pressing right must not resurrect left.
-    line("km.right(1)");
-    assert(g_mask_writes[g_mask_count - 1u] == KMCMD_BUTTON_RIGHT);
-}
-
-// State 2 only cleared our copy of the mask; the engine still holds the
-// button. The explicit release that follows must therefore reach the sink,
-// even though kmcmd's own state already reads "released".
-static void test_release_after_silent_release_still_emits(void)
-{
-    setup();
-    line("km.left(1)");
-    line("km.left(2)");
-    const uint32_t before = g_mask_count;
-    assert(line("km.left(0)") == KMCMD_HANDLED);
-    assert(g_mask_count == before + 1u);
-    assert(g_mask_writes[g_mask_count - 1u] == 0u);
-    assert(strstr(g_reply, "(!") == NULL);
-}
-
-// A bare getter. MAKCU returns a lock indicator here; we answer with what we
-// actually know -- our own injected state -- and must not emit a frame.
-static void test_button_query_does_not_emit(void)
-{
-    setup();
-    line("km.left(1)");
-    const uint32_t before = g_mask_count;
-    assert(line("km.left()") == KMCMD_HANDLED);
-    assert(g_mask_count == before);
-    assert(g_reply[0] != '\0');
-}
-
-// km.click(button[,count]) -- button 1..5. Each click has to be a press on one
-// report and a release on a later one; collapsing them into a single mask write
-// would be a press the PC never sees end.
-static void test_click_presses_and_releases(void)
-{
-    setup();
-    assert(line("km.click(1)") == KMCMD_HANDLED);
-    drain();
-    assert(g_mask_count >= 2u);
-    assert(g_mask_writes[0] == KMCMD_BUTTON_LEFT);
-    assert(g_mask_writes[1] == 0u);
-
-    setup();
-    assert(line("km.click(2,3)") == KMCMD_HANDLED);
-    drain();
-    uint32_t presses = 0u;
-    for (uint32_t i = 0u; i < g_mask_count; ++i) {
-        if (g_mask_writes[i] == KMCMD_BUTTON_RIGHT) {
-            presses++;
-        }
-    }
-    assert(presses == 3u);
-    // Ends released. A click that left the button down would be a stuck button
-    // on the PC with no further command coming.
-    assert(g_mask_writes[g_mask_count - 1u] == 0u);
-}
-
-// BUTTON_STATE carries hold_ms (u16). The engine times it in wall-clock
-// milliseconds from the host's frame ticks, so the delay goes out as asked,
-// whatever the device's report rate.
-static void test_click_delay_becomes_hold_ms(void)
-{
-    setup();
-    assert(line("km.click(1,1,50)") == KMCMD_HANDLED);
-    drain();
-    assert(g_mask_writes[0] == KMCMD_BUTTON_LEFT);
-    assert(g_mask_hold[0] == 50u);
-}
-
-// The engine restores the pre-click mask when a timed click's hold expires. If
-// the clicked button was already down it is down again afterwards, and the
-// mirror has to agree or the release that follows is acked without a frame.
-static void test_timed_click_on_a_held_button_leaves_it_releasable(void)
-{
-    setup();
-    assert(line("km.left(1)") == KMCMD_HANDLED);
-    assert(g_mask_count == 1u);
-    assert(line("km.click(1,1,50)") == KMCMD_HANDLED);
-    drain();
-    assert(g_mask_count == 2u);
-    assert(g_mask_writes[1] == KMCMD_BUTTON_LEFT && g_mask_hold[1] == 50u);
-
-    assert(line("km.left(0)") == KMCMD_HANDLED);
-    assert(g_mask_count == 3u);
-    assert(g_mask_writes[2] == 0u);
-
-    // A click on a button that was up still ends up, with nothing to send.
-    setup();
-    assert(line("km.click(1,1,50)") == KMCMD_HANDLED);
-    drain();
-    assert(g_mask_count == 1u);
-    assert(line("km.left(0)") == KMCMD_HANDLED);
-    assert(g_mask_count == 1u);
-}
-
-// After a silent release (km.left(2)) the FPGA still holds the button, and
-// that held mask is what the engine restores when a timed click expires. The
-// sent mirror has to follow the FPGA, not the host's mirror, or the later
-// release is acked with no frame and the button stays down.
-static void test_timed_click_after_a_silent_release_restores_the_sent_mask(void)
-{
-    setup();
-    assert(line("km.left(1)") == KMCMD_HANDLED);
-    assert(line("km.left(2)") == KMCMD_HANDLED);
-    assert(line("km.click(2,1,50)") == KMCMD_HANDLED);
-    drain();
-    const uint32_t before = g_mask_count;
-    assert(line("km.left(0)") == KMCMD_HANDLED);
-    assert(g_mask_count == before + 1u);
-    assert(g_mask_writes[g_mask_count - 1u] == 0u);
-}
-
-// A click that arrives while the previous click's release is still queued
-// must not drop that release.
-static void test_click_keeps_the_previous_clicks_release(void)
-{
-    setup();
-    assert(line("km.click(1)") == KMCMD_HANDLED);
-    (void)kmcmd_step();
-    assert(g_mask_count == 1u && g_mask_writes[0] == KMCMD_BUTTON_LEFT);
-    assert(line("km.click(2)") == KMCMD_HANDLED);
-    drain();
-    assert(g_mask_count == 4u);
-    assert(g_mask_writes[1] == 0u);
-    assert(g_mask_writes[2] == KMCMD_BUTTON_RIGHT);
-    assert(g_mask_writes[3] == 0u);
-}
-
-// Saturation floors at -INT32_MAX so a budget can always be negated.
-static void test_negative_budget_saturates_negatable(void)
-{
-    setup();
-    assert(line("km.move(-2147483647,0)") == KMCMD_HANDLED);
-    assert(line("km.move(-2147483647,0)") == KMCMD_HANDLED);
-    assert(kmcmd_pending_counts() == 2147483647u);
-}
-
-// Budgets are int32. Two maximal moves, or a maximal move with a segment
-// count, used to overflow (signed, so undefined; in practice a wrap that
-// drained the cursor the other way).
-static void test_huge_move_budgets_saturate(void)
-{
-    setup();
-    assert(line("km.move(2147483647,0,2)") == KMCMD_HANDLED);
-    assert(line("km.move(2147483647,-2147483647)") == KMCMD_HANDLED);
-    assert(line("km.move(0,-2147483647)") == KMCMD_HANDLED);
-    assert(line("km.wheel(2147483647)") == KMCMD_HANDLED);
-    assert(line("km.wheel(2147483647)") == KMCMD_HANDLED);
-    for (uint32_t i = 0u; i < 16u; ++i) {
-        (void)kmcmd_step();
-    }
-    assert(g_step_count != 0u);
-    for (uint32_t i = 0u; i < g_step_count; ++i) {
-        assert(g_steps[i].dx >= 0 && g_steps[i].dy <= 0 && g_steps[i].wheel >= 0);
-    }
-}
-
-// hold_ms is u16 on the wire. A host asking for a minute of hold must be
-// clamped, not wrapped -- a wrap would turn a long hold into a short one.
-static void test_click_hold_is_clamped_not_wrapped(void)
-{
-    setup();
-    line("km.click(1,1,100000)");  // past u16
-    drain();
-    assert(g_mask_hold[0] == 65535u);
-    setup();
-    line("km.click(1,1,60000)");  // a minute fits, and goes out as asked
-    drain();
-    assert(g_mask_hold[0] == 60000u);
-}
-
-static void test_click_rejects_an_unknown_button(void)
-{
-    setup();
-    assert(line("km.click(9)") == KMCMD_HANDLED);
-    assert(replied("!"));
-    assert(g_mask_count == 0u);
-}
-
-// --- wheel and pan ------------------------------------------------------------
-
-// MAKCU: "delta is clamped to +/-1 step (positive for scroll up, negative for
-// scroll down)" because Windows rejects multi-step scrolls in one command --
-// so km.wheel(-5) is documented to move one notch down. We do NOT clamp the
-// request away: we clamp each STEP to one notch and queue the rest, so the
-// total scroll a host asked for actually happens.
-static void test_wheel_is_one_notch_per_step_but_keeps_the_total(void)
-{
-    setup();
-    assert(line("km.wheel(-5)") == KMCMD_HANDLED);
-    drain();
-    int32_t total = 0;
+    int32_t wheel = 0;
+    int32_t pan = 0;
     for (uint32_t i = 0u; i < g_step_count; ++i) {
         assert(g_steps[i].wheel >= -1 && g_steps[i].wheel <= 1);
-        total += g_steps[i].wheel;
+        wheel += g_steps[i].wheel;
+        pan += g_steps[i].pan;
     }
-    assert(total == -5);
-    assert(g_step_count == 5u);
+    assert(wheel == 3 && pan == -2);
 }
 
-static void test_pan_is_accepted(void)
+static void test_a_refusing_sink_keeps_the_budget(void)
 {
     setup();
-    assert(line("km.pan(3)") == KMCMD_HANDLED);
-    drain();
-    int32_t total = 0;
-    for (uint32_t i = 0u; i < g_step_count; ++i) {
-        total += g_steps[i].pan;
-    }
-    assert(total == 3);
-}
-
-// Motion and scroll queued together must not serialise into separate reports
-// when they could share one -- the RELATIVE payload carries x, y, wheel and pan
-// in the same command.
-static void test_move_and_wheel_share_a_step(void)
-{
-    setup();
-    line("km.move(4,4)");
-    line("km.wheel(1)");
-    assert(kmcmd_step());
-    assert(g_step_count == 1u);
-    assert(g_steps[0].dx == 4);
-    assert(g_steps[0].dy == 4);
-    assert(g_steps[0].wheel == 1);
-}
-
-// --- locks --------------------------------------------------------------------
-
-// Button locks map onto PHYSICAL_MASK, which the contract defines as
-// buttons-only (a u64 button_mask and nothing else).
-static void test_button_locks_reach_the_physical_mask(void)
-{
-    setup();
-    assert(line("km.lock_ml(1)") == KMCMD_HANDLED);
-    assert(g_physical_count == 1u);
-    assert(g_physical_masks[0] == KMCMD_BUTTON_LEFT);
-
-    assert(line("km.lock_mr(1)") == KMCMD_HANDLED);
-    assert(g_physical_masks[1] == (KMCMD_BUTTON_LEFT | KMCMD_BUTTON_RIGHT));
-
-    assert(line("km.lock_ml(0)") == KMCMD_HANDLED);
-    assert(g_physical_masks[2] == KMCMD_BUTTON_RIGHT);
-}
-
-// The other half of constraint 2. PHYSICAL_MASK has no motion field, so an
-// axis lock is not implementable and must not report success. This is the case
-// most likely to be "fixed" later by someone inventing a wire feature, which
-// is exactly why it is pinned.
-static void test_axis_locks_are_refused(void)
-{
-    const char *const axis_locks[] = {
-        "km.lock_mx(1)", "km.lock_my(1)",  "km.lock_mw(1)",
-        "km.lock_mx+(1)", "km.lock_my-(1)", "km.lock_mw+(1)",
-    };
-    for (uint32_t i = 0u; i < sizeof(axis_locks) / sizeof(axis_locks[0]); ++i) {
-        setup();
-        assert(line(axis_locks[i]) == KMCMD_HANDLED);
-        assert(replied("!"));
-        assert(g_physical_count == 0u);
-        assert(kmcmd_refused() == 1u);
-    }
-}
-
-// catch_<target> requires the device to divert a physical event to the host
-// rather than to the PC. There is no FPGA->MCU command for that, so it cannot
-// work; the MCU sees reports only as REPORT_FRAGMENT telemetry, which is a
-// copy, not an interception.
-static void test_catch_is_refused(void)
-{
-    setup();
-    assert(line("km.catch_ml(1)") == KMCMD_HANDLED);
-    assert(replied("!"));
-}
-
-// --- keyboard -----------------------------------------------------------------
-
-// The FPGA enumerates and clones a HID *boot mouse* (descriptors.py refuses a
-// capture without bInterfaceProtocol == 2). There is no keyboard interface to
-// inject into, so MAKCU's keyboard half must be refused rather than accepted
-// into a void.
-static void test_keyboard_commands_are_refused(void)
-{
-    const char *const keys[] = {
-        "km.press('a')", "km.down('shift')", "km.up(\"ctrl\")", "km.string(\"Hello\")",
-    };
-    for (uint32_t i = 0u; i < sizeof(keys) / sizeof(keys[0]); ++i) {
-        setup();
-        assert(line(keys[i]) == KMCMD_HANDLED);
-        assert(replied("!"));
-    }
-}
-
-// --- reply framing: the one place the two protocols genuinely conflict --------
-//
-// MAKCU specifies a reply for every setter: "all responses start with km. and
-// end with CRLF followed by the prompt >>>", and echo(0) turns the setter ACK
-// off. KMBox host libraries are fire-and-forget and read nothing back. A single
-// framing cannot satisfy both, so the mode picks one.
-
-static void test_makcu_mode_acks_setters_with_the_prompt(void)
-{
-    setup();
-    kmcmd_set_mode(KMCMD_MODE_MAKCU);
-    line("km.move(1,2)");
-    assert(replied("km."));
-    assert(replied(">>>"));
-}
-
-static void test_kmbox_mode_is_silent_on_accepted_setters(void)
-{
-    setup();
-    kmcmd_set_mode(KMCMD_MODE_KMBOX);
-    line("km.move(1,2)");
-    assert(g_reply[0] == '\0');
-    drain();
-    assert(total_dx() == 1);
-}
-
-// Silence is only correct for something that worked. A refusal has to be
-// audible in every mode, or an unsupported command looks like a successful one.
-static void test_refusals_are_reported_even_in_kmbox_mode(void)
-{
-    setup();
-    kmcmd_set_mode(KMCMD_MODE_KMBOX);
-    assert(line("km.moveto(1,2)") == KMCMD_HANDLED);
-    assert(replied("!"));
-}
-
-// MAKCU's echo(0) suppresses setter ACKs. It must not suppress refusals for
-// the same reason.
-static void test_echo_off_suppresses_acks_only(void)
-{
-    setup();
-    kmcmd_set_mode(KMCMD_MODE_MAKCU);
-    assert(line("km.echo(0)") == KMCMD_HANDLED);
-
-    line("km.move(1,2)");
-    assert(g_reply[0] == '\0');
-
-    assert(line("km.moveto(1,2)") == KMCMD_HANDLED);
-    assert(replied("!"));
-
-    assert(line("km.echo(1)") == KMCMD_HANDLED);
-    line("km.move(1,2)");
-    assert(replied(">>>"));
-}
-
-// With the parser off, km lines must fall through so the console answers them
-// itself. This is the escape hatch for an operator who typed something that
-// only looks like a km command.
-static void test_off_mode_passes_everything_through(void)
-{
-    setup();
-    kmcmd_set_mode(KMCMD_MODE_OFF);
-    assert(line("km.move(1,2)") == KMCMD_NOT_MINE);
-    assert(g_step_count == 0u);
-    assert(!kmcmd_pending());
-}
-
-static void test_version_answers_locally(void)
-{
-    setup();
-    assert(line("km.version()") == KMCMD_HANDLED);
-    assert(g_reply[0] != '\0');
-    assert(replied("km."));
-}
-
-// --- no sink bound ------------------------------------------------------------
-
-// The console is brought up before the injection session is wired, and an
-// operator can type into it at any time. A parse with no sink must answer
-// rather than fault, and must not pretend the motion happened.
-static void test_no_sink_is_survivable(void)
-{
-    const kmcmd_ops_t ops = {
-        .relative = NULL,
-        .buttons = NULL,
-        .physical_mask = NULL,
-        .ready = NULL,
-        .ctx = NULL,
-    };
-    kmcmd_init(&ops);
-    kmcmd_set_mode(KMCMD_MODE_MAKCU);
-    memset(g_reply, 0, sizeof(g_reply));
-    assert(kmcmd_line("km.move(10,10)", g_reply, sizeof(g_reply)) == KMCMD_HANDLED);
-    // A NULL ready() cannot be assumed ready: it means nothing is wired.
-    assert(strstr(g_reply, "!") != NULL);
-    (void)kmcmd_step();
-}
-
-// A reply buffer too small for the answer must be truncated and NUL terminated,
-// never overrun. The console's own writer may take fewer bytes than offered,
-// and this is the same bargain one layer up.
-static void test_reply_buffer_is_never_overrun(void)
-{
-    setup();
-    char small[8];
-    memset(small, 0x5A, sizeof(small));
-    (void)kmcmd_line("km.move(123456,123456)", small, sizeof(small));
-    bool terminated = false;
-    for (uint32_t i = 0u; i < sizeof(small); ++i) {
-        if (small[i] == '\0') {
-            terminated = true;
-            break;
-        }
-    }
-    assert(terminated);
-
-    // And a zero-length buffer must simply write nothing.
-    (void)kmcmd_line("km.move(1,1)", small, 0u);
-}
-
-// --- pad.* --------------------------------------------------------------------
-//
-// The pad namespace drives ABSOLUTE through the `absolute` op. The vector is
-// state, as the button mask is: a setter edits one channel and the sink sees
-// the whole mask and all seven values every time.
-
-static void pad_setup(void)
-{
-    setup();
-    g_device_class = KMCMD_DEVICE_PAD;
-}
-
-static void test_pad_axis_setters_hold_one_channel_and_resend_the_vector(void)
-{
-    pad_setup();
-    assert(line("pad.lx(1000)") == KMCMD_HANDLED);
-    assert(g_abs_count == 1u);
-    assert(g_abs_masks[0] == (1u << KMCMD_PAD_LX));
-    assert(g_abs_values[0][KMCMD_PAD_LX] == 1000);
-    assert(replied("pad.lx(1000)") && replied(">>>"));
-
-    assert(line("pad.ry(-32768)") == KMCMD_HANDLED);
-    assert(g_abs_count == 2u);
-    // lx stays held: the mask is state, not an event.
-    assert(g_abs_masks[1] == ((1u << KMCMD_PAD_LX) | (1u << KMCMD_PAD_RY)));
-    assert(g_abs_values[1][KMCMD_PAD_LX] == 1000);
-    assert(g_abs_values[1][KMCMD_PAD_RY] == -32768);
-
-    assert(line("pad.rt(32767)") == KMCMD_HANDLED);
-    assert(g_abs_values[2][KMCMD_PAD_RT] == 32767);
-    assert(g_abs_masks[2] == ((1u << KMCMD_PAD_LX) | (1u << KMCMD_PAD_RY) | (1u << KMCMD_PAD_RT)));
-
-    // Out of the normalized range: refused, nothing sent, mirror untouched.
-    assert(line("pad.lx(32768)") == KMCMD_HANDLED);
-    assert(replied("badargs"));
-    assert(g_abs_count == 3u);
-    assert(line("pad.ly(-32769)") == KMCMD_HANDLED);
-    assert(replied("badargs"));
-    assert(g_abs_count == 3u);
-}
-
-static void test_pad_hat_accepts_0_to_8_only(void)
-{
-    pad_setup();
-    assert(line("pad.hat(3)") == KMCMD_HANDLED);
-    assert(g_abs_count == 1u);
-    assert(g_abs_masks[0] == (1u << KMCMD_PAD_HAT));
-    assert(g_abs_values[0][KMCMD_PAD_HAT] == 3);
-
-    assert(line("pad.hat(8)") == KMCMD_HANDLED);  // the null (centred) value is a held value too
-    assert(g_abs_count == 2u);
-    assert(g_abs_values[1][KMCMD_PAD_HAT] == KMCMD_PAD_HAT_NULL);
-
-    assert(line("pad.hat(9)") == KMCMD_HANDLED);
-    assert(replied("badstate"));
-    assert(line("pad.hat(-1)") == KMCMD_HANDLED);
-    assert(replied("badstate"));
-    assert(g_abs_count == 2u);
-}
-
-// A setter that changes nothing is acked but sends no frame, as km.left(1)
-// twice does: the FPGA already holds exactly this.
-static void test_pad_unchanged_setter_is_acked_without_a_frame(void)
-{
-    pad_setup();
-    line("pad.lx(5)");
-    assert(g_abs_count == 1u);
-    assert(line("pad.lx(5)") == KMCMD_HANDLED);
-    assert(g_abs_count == 1u);
-    assert(strstr(g_reply, "(!") == NULL);
-    assert(line("pad.lx(6)") == KMCMD_HANDLED);  // a new value is a change
-    assert(g_abs_count == 2u);
-
-    // pad.release() is the exception: it always reaches the sink, because the
-    // mirror records what was queued, not what the FPGA confirmed, and a
-    // release is what a host repeats to get out of a stuck state.
-    pad_setup();
-    assert(line("pad.release()") == KMCMD_HANDLED);
-    assert(g_abs_count == 1u);
-    assert(g_abs_masks[0] == 0u);
-    assert(strstr(g_reply, "(!") == NULL);
-}
-
-// During pad.hold the sink is still holding every channel, so a setter for a
-// different one must re-send them all (it cancels the timer). Zeroing the
-// mirror when the timer was armed made that setter send its own channel alone:
-// the others dropped at once and the new one was then held for good.
-static void test_pad_setter_during_hold_keeps_the_other_channels(void)
-{
-    pad_setup();
-    line("pad.lx(100)");
-    assert(line("pad.hold(500)") == KMCMD_HANDLED);
-    kmcmd_set_mode(KMCMD_MODE_MAKCU);
-    assert(line("pad.lx()") == KMCMD_HANDLED);
-    assert(replied("100"));  // still held, and the getter says so
-
-    assert(line("pad.ly(50)") == KMCMD_HANDLED);
-    assert(g_abs_count == 2u);
-    assert(g_abs_masks[1] == ((1u << KMCMD_PAD_LX) | (1u << KMCMD_PAD_LY)));
-    assert(g_abs_values[1][KMCMD_PAD_LX] == 100);
-    assert(g_abs_values[1][KMCMD_PAD_LY] == 50);
-
-    // Timer expired with nothing sent meanwhile: the sink released everything,
-    // so the next setter holds its own channel only and is not short-circuited.
-    pad_setup();
-    line("pad.lx(100)");
-    line("pad.hold(500)");
-    g_abs_hold_active = false;
-    assert(line("pad.lx()") == KMCMD_HANDLED);
-    assert(!replied("100"));
-    assert(line("pad.ly(50)") == KMCMD_HANDLED);
-    assert(g_abs_count == 2u);
-    assert(g_abs_masks[1] == (1u << KMCMD_PAD_LY));
-    assert(line("pad.lx(100)") == KMCMD_HANDLED);  // not "unchanged": it was released
-    assert(g_abs_count == 3u);
-}
-
-static void test_pad_release_sends_mask_zero_and_keeps_the_values(void)
-{
-    pad_setup();
-    line("pad.lx(700)");
-    line("pad.hat(2)");
-    assert(line("pad.release()") == KMCMD_HANDLED);
-    assert(g_abs_count == 3u);
-    assert(g_abs_masks[2] == 0u);
-    // Re-holding one channel does not resurrect the other.
-    assert(line("pad.lx(700)") == KMCMD_HANDLED);
-    assert(g_abs_masks[3] == (1u << KMCMD_PAD_LX));
-    assert(g_abs_values[3][KMCMD_PAD_LX] == 700);
-}
-
-// A refusing sink rolls the edit back, as handle_button does: the mirror must
-// never run ahead of what the FPGA holds.
-static void test_pad_refused_setter_rolls_back(void)
-{
-    pad_setup();
-    line("pad.lx(100)");
+    expect_line("km.move(100,0)", "");
     g_refuse_after = 0u;
-    assert(line("pad.ly(200)") == KMCMD_HANDLED);
-    assert(replied("busy"));
-    assert(kmcmd_dropped() == 1u);
+    assert(!kmcmd_step());
+    assert(kmcmd_pending_counts() == 100u);
     g_refuse_after = 0xFFFFFFFFu;
-    // The next edit carries the rolled-back vector: lx held, ly not.
-    assert(line("pad.rx(1)") == KMCMD_HANDLED);
-    assert(g_abs_masks[g_abs_count - 1u] == ((1u << KMCMD_PAD_LX) | (1u << KMCMD_PAD_RX)));
-    assert(g_abs_values[g_abs_count - 1u][KMCMD_PAD_LY] == 0);
+    drain();
+    assert(total_dx() == 100);
+    assert(kmcmd_dropped() == 1u);
 }
 
-static void test_pad_btn_reuses_the_button_mask(void)
-{
-    pad_setup();
-    assert(line("pad.btn(1,1)") == KMCMD_HANDLED);
-    assert(g_mask_count == 1u && g_mask_writes[0] == 0x1u);
-    assert(line("pad.btn(14,1)") == KMCMD_HANDLED);
-    assert(g_mask_writes[1] == (0x1u | (1u << 13)));
-    assert(line("pad.btn(1,0)") == KMCMD_HANDLED);
-    assert(g_mask_writes[2] == (1u << 13));
-    assert(line("pad.btn(32,1)") == KMCMD_HANDLED);
-    assert(g_mask_writes[3] == ((1u << 13) | 0x80000000u));
-
-    assert(line("pad.btn(0,1)") == KMCMD_HANDLED);
-    assert(replied("nobutton"));
-    assert(line("pad.btn(33,1)") == KMCMD_HANDLED);
-    assert(replied("nobutton"));
-    assert(line("pad.btn(2,2)") == KMCMD_HANDLED);
-    assert(replied("badstate"));
-    assert(line("pad.btn(2)") == KMCMD_HANDLED);
-    assert(replied("badargs"));
-    assert(g_mask_count == 4u);
-}
-
-static void test_pad_hold_arms_the_sink_timer_and_clears_the_mirror(void)
-{
-    pad_setup();
-    line("pad.lx(300)");
-    assert(line("pad.hold(250)") == KMCMD_HANDLED);
-    assert(g_abs_hold_count == 1u && g_abs_hold_ms == 250u);
-    assert(g_abs_count == 1u);  // the release is the sink's, not a frame from here
-    // Even though the mirror says released, an explicit release must reach the
-    // sink so it can supersede the pending timed release.
-    assert(line("pad.release()") == KMCMD_HANDLED);
-    assert(g_abs_count == 2u);
-    assert(g_abs_masks[1] == 0u);
-
-    // The timer runs out just as the release is sent. The release holds
-    // nothing, so it must not be refused as busy and leave the mirror held.
-    pad_setup();
-    line("pad.lx(300)");
-    assert(line("pad.hold(250)") == KMCMD_HANDLED);
-    g_abs_hold_expires_on_send = true;
-    assert(line("pad.release()") == KMCMD_HANDLED);
-    assert(!replied("busy"));
-    assert(g_abs_count == 2u);
-    assert(g_abs_masks[1] == 0u);
-    assert(!g_abs_expect_hold[1]);
-
-    pad_setup();
-    line("pad.lx(300)");
-    assert(line("pad.hold(250)") == KMCMD_HANDLED);
-    // Re-holding the same value during the hold window must also reach the sink.
-    assert(line("pad.lx(300)") == KMCMD_HANDLED);
-    assert(g_abs_count == 2u);
-    assert(g_abs_masks[1] == (1u << KMCMD_PAD_LX));
-
-    assert(line("pad.hold(0)") == KMCMD_HANDLED);
-    assert(replied("badargs"));
-    assert(line("pad.hold()") == KMCMD_HANDLED);
-    assert(replied("badargs"));
-}
-
-static void test_pad_getters_answer_the_held_state(void)
-{
-    pad_setup();
-    assert(line("pad.lx()") == KMCMD_HANDLED);
-    assert(replied("pad.lx(0)"));
-    assert(line("pad.hat()") == KMCMD_HANDLED);
-    assert(replied("pad.hat(8)"));  // released: centred
-    line("pad.lx(-7)");
-    line("pad.hat(5)");
-    const uint32_t before = g_abs_count;
-    assert(line("pad.lx()") == KMCMD_HANDLED);
-    assert(replied("pad.lx(-7)"));
-    assert(line("pad.hat()") == KMCMD_HANDLED);
-    assert(replied("pad.hat(5)"));
-    assert(g_abs_count == before);  // a query emits nothing
-}
-
-// The refusal matrix. km.* on a pad and pad.* on a mouse are refused by class,
-// ahead of `notready`; NONE refuses both; UNKNOWN defers to `ready`.
-static void test_pad_and_mouse_refusal_matrix(void)
+static void test_refusals_by_device_and_link(void)
 {
     setup();
-    g_device_class = KMCMD_DEVICE_PAD;
-    assert(line("km.move(1,1)") == KMCMD_HANDLED);
-    assert(replied("nomouse"));
-    assert(line("km.left(1)") == KMCMD_HANDLED);
-    assert(replied("nomouse"));
-    assert(line("pad.btn(1,1)") == KMCMD_HANDLED);
-    assert(g_mask_count == 1u && g_mask_writes[0] == 0x1u);
-    assert(line("km.left(2)") == KMCMD_HANDLED);
-    assert(replied("nomouse"));
-    assert(line("pad.btn(2,1)") == KMCMD_HANDLED);
-    assert(g_mask_count == 2u && g_mask_writes[1] == 0x3u);
-    assert(!kmcmd_pending());
-
-    setup();
-    g_device_class = KMCMD_DEVICE_MOUSE;
-    assert(line("pad.lx(1)") == KMCMD_HANDLED);
-    assert(replied("nopad"));
-    assert(line("pad.btn(1,1)") == KMCMD_HANDLED);
-    assert(replied("nopad"));
-    assert(line("pad.release()") == KMCMD_HANDLED);
-    assert(replied("nopad"));
-    assert(g_abs_count == 0u && g_mask_count == 0u);
-
-    setup();
-    g_device_class = KMCMD_DEVICE_NONE;
-    assert(line("pad.lx(1)") == KMCMD_HANDLED);
-    assert(replied("nopad"));
-    assert(line("km.move(1,1)") == KMCMD_HANDLED);
-    assert(replied("nomouse"));
-
-    setup();
-    g_device_class = KMCMD_DEVICE_UNKNOWN;
     g_ready = false;
-    assert(line("pad.lx(1)") == KMCMD_HANDLED);
-    assert(replied("notready"));
-    assert(line("km.move(1,1)") == KMCMD_HANDLED);
-    assert(replied("notready"));
-
-    // An absent `absolute` op is a build problem and the more specific answer.
-    const kmcmd_ops_t no_abs = {
-        .buttons = sink_buttons,
-        .ready = sink_ready,
-        .device_class = sink_device_class,
-    };
+    expect_line("km.move(1,1)", "ERR\r\n>>> ");
+    assert(strcmp(kmcmd_last_refusal(), "notready") == 0);
+    // Queries need no link.
+    expect_line("km.left()", "0\r\n>>> ");
+    g_ready = true;
     g_device_class = KMCMD_DEVICE_PAD;
-    kmcmd_init(&no_abs);
-    kmcmd_set_mode(KMCMD_MODE_MAKCU);
-    assert(line("pad.lx(1)") == KMCMD_HANDLED);
-    assert(replied("nosink"));
-}
-
-// pad.* obeys the km mode gate and reply framing: OFF -> NOT_MINE, KMBOX ->
-// silent acks, unknown pad name -> refused here (it is addressed to us).
-static void test_pad_namespace_framing_and_mode_gate(void)
-{
-    pad_setup();
-    kmcmd_set_mode(KMCMD_MODE_OFF);
-    assert(line("pad.lx(1)") == KMCMD_NOT_MINE);
-    assert(g_abs_count == 0u);
-
-    kmcmd_set_mode(KMCMD_MODE_KMBOX);
-    assert(line("pad.lx(1)") == KMCMD_HANDLED);
-    assert(g_reply[0] == '\0');
-    assert(g_abs_count == 1u);
-    assert(line("pad.hat(9)") == KMCMD_HANDLED);  // refusals are audible in every mode
-    assert(replied("pad.hat(!badstate)"));
-
-    kmcmd_set_mode(KMCMD_MODE_MAKCU);
-    assert(line("pad.nosuch(1)") == KMCMD_HANDLED);
-    assert(replied("pad.nosuch(!unknown)"));
-    // The pad namespace does not leak km names, nor km the pad ones.
-    assert(line("pad.move(1,1)") == KMCMD_HANDLED);
-    assert(replied("!unknown"));
-    assert(line("km.lx(1)") == KMCMD_HANDLED);
-    assert(replied("km.lx(!unknown)"));
-    // And a bare `lx(1)` is not ours at all.
-    assert(line("lx(1)") == KMCMD_NOT_MINE);
-}
-
-// The link dropping voids the held vector exactly as it voids the button mask.
-static void test_pad_link_loss_clears_the_held_vector(void)
-{
-    pad_setup();
-    line("pad.lx(9)");
+    expect_line("km.left(1)", "ERR\r\n>>> ");
+    assert(strcmp(kmcmd_last_refusal(), "nomouse") == 0);
+    g_device_class = KMCMD_DEVICE_NONE;
+    expect_line("km.click(1)", "ERR\r\n>>> ");
+    g_device_class = KMCMD_DEVICE_MOUSE;
+    expect_line("km.move(500,0)", "");
+    expect_line("km.left(1)", "");
     kmcmd_set_link(false);
-    kmcmd_set_link(true);
-    assert(line("pad.lx()") == KMCMD_HANDLED);
-    assert(replied("pad.lx(0)"));
-    assert(line("pad.lx(9)") == KMCMD_HANDLED);  // a change again: it goes out
-    assert(g_abs_count == 2u);
+    assert(!kmcmd_pending());
+    drain();
+    assert(g_step_count == 0u && g_mask_count == 0u);
 }
 
-// --- counters -----------------------------------------------------------------
+// --- pointer estimate -------------------------------------------------------------
 
-static void test_counters_separate_accepted_from_refused(void)
+static void test_getpos_screen_moveto(void)
+{
+    setup();
+    g_obs_follows = true;
+    expect_line("km.getpos()", "km.getpos(960,540)\r\n>>> ");
+    // Every forwarded report moves the estimate, physical motion included.
+    g_obs.sum_x += 10;
+    g_obs.sum_y -= 5;
+    expect_line("km.getpos()", "km.getpos(970,535)\r\n>>> ");
+    // screen(w,h) sets the size and centres the estimate.
+    expect_line("km.screen(800,600)", "");
+    expect_line("km.screen()", "km.screen(800,600)\r\n>>> ");
+    expect_line("km.getpos()", "km.getpos(400,300)\r\n>>> ");
+    expect_line("km.screen(0,600)", "ERR\r\n>>> ");
+    expect_line("km.screen(32768,600)", "ERR\r\n>>> ");
+    // Clamped to the screen.
+    g_obs.sum_x += 5000;
+    expect_line("km.getpos()", "km.getpos(799,300)\r\n>>> ");
+    expect_line("km.moveto(500,350)", "");
+    drain();
+    expect_line("km.getpos()", "km.getpos(500,350)\r\n>>> ");
+    expect_line("km.moveto(-1,0)", "ERR\r\n>>> ");
+    expect_line("km.moveto(32767,0)", "ERR\r\n>>> ");
+    // A target past the screen edge is the edge.
+    expect_line("km.moveto(32766,0)", "");
+    drain();
+    expect_line("km.getpos()", "km.getpos(799,0)\r\n>>> ");
+}
+
+static void test_silent_moves_clicks_and_returns(void)
+{
+    setup();
+    g_obs_follows = true;
+    expect_line("km.screen(800,600)", "");
+    expect_line("km.silent(500,300)", "");
+    expect_line("km.moving()", "1\r\n>>> ");
+    drain();
+    assert(g_mask_count == 1u && g_mask_writes[0] == KMCMD_BUTTON_LEFT);
+    assert(g_mask_hold[0] >= 35u && g_mask_hold[0] <= 75u);
+    // Out by 100, click, back by 100; the click comes after the last step out.
+    assert(total_dx() == 0);
+    expect_line("km.getpos()", "km.getpos(400,300)\r\n>>> ");
+}
+
+static void test_getpos_without_telemetry_counts_own_motion(void)
+{
+    setup();
+    g_obs_valid = false;
+    expect_line("km.move(-60,40)", "");
+    drain();
+    expect_line("km.getpos()", "km.getpos(900,580)\r\n>>> ");
+}
+
+// --- settings ---------------------------------------------------------------------
+
+static void test_baud(void)
+{
+    setup();
+    expect_line("km.baud()", "115200\r\n>>> ");
+    expect_line("km.baud(4000000)", "");
+    expect_line("km.baud()", "4000000\r\n>>> ");
+    expect_line("km.baud(0)", "");  // 0 means 115200
+    expect_line("km.baud()", "115200\r\n>>> ");
+    expect_line("km.baud(9600)", "ERR\r\n>>> ");
+    assert(kmcmd_baud() == KMCMD_BAUD_DEFAULT);
+}
+
+static void test_autorelease_and_heartbeat(void)
+{
+    setup();
+    expect_line("km.autorelease(100)", "");
+    expect_line("km.autorelease()", "100\r\n>>> ");
+    expect_line("km.left(1)", "");
+    (void)kmcmd_step();
+    assert(g_mask_count == 1u);
+    g_now += 90u;
+    expect_line("km.heartbeat()", "");  // restarts the timer
+    g_now += 90u;
+    (void)kmcmd_step();
+    assert(g_mask_count == 1u);
+    g_now += 10u;
+    (void)kmcmd_step();
+    assert(g_mask_count == 2u && g_mask_writes[1] == 0u);
+    expect_line("km.left()", "0\r\n>>> ");
+    expect_line("km.autorelease(60001)", "ERR\r\n>>> ");
+    expect_line("km.autorelease(0)", "");
+    expect_line("km.heartbeat(1)", "ERR\r\n>>> ");
+}
+
+// --- MAK_API binary -----------------------------------------------------------------
+
+static void test_binary_identity_and_versions(void)
+{
+    setup();
+    EXPECT_FRAME(KMCMD_OP_DEVICE, NULL, 0u, 0xDE, 0xAD, 0x01, 0x00, 0x02, 0x01);
+    EXPECT_FRAME(KMCMD_OP_FIRMWARE_VERSION, NULL, 0u, 0xDE, 0xAD, 0x04, 0x00, 0x04, 0x01, 0x00,
+                 0x00, 0x00);
+    EXPECT_FRAME(KMCMD_OP_API_VERSION, NULL, 0u, 0xDE, 0xAD, 0x04, 0x00, 0x70, 0x01, 0x00, 0x00,
+                 0x00);
+    g_device_class = KMCMD_DEVICE_PAD;
+    EXPECT_FRAME(KMCMD_OP_DEVICE, NULL, 0u, 0xDE, 0xAD, 0x01, 0x00, 0x02, 0x00);
+}
+
+static void test_binary_baud_frames(void)
+{
+    setup();
+    // The legacy frames count CMD in LEN; the payload is still four bytes.
+    assert(kmcmd_frame_payload_length(KMCMD_OP_SET_BAUD, 5u) == 4u);
+    assert(kmcmd_frame_payload_length(KMCMD_OP_SET_BAUD, 4u) == 4u);
+    assert(kmcmd_frame_payload_length(KMCMD_OP_SET_BAUD, 2u) == 4u);
+    assert(kmcmd_frame_payload_length(KMCMD_OP_SET_BAUD, 8u) == 7u);
+    assert(kmcmd_frame_payload_length(KMCMD_OP_GET_BAUD, 0u) == 0u);
+    assert(kmcmd_frame_payload_length(KMCMD_OP_GET_BAUD, 1u) == 0u);
+    assert(kmcmd_frame_payload_length(KMCMD_OP_MOVE, 4u) == 4u);
+
+    EXPECT_FRAME(KMCMD_OP_GET_BAUD, NULL, 0u, 0xDE, 0xAD, 0x04, 0x00, 0xA4, 0x00, 0xC2, 0x01,
+                 0x00);
+    // The py-lib's 4 Mbaud switch: DE AD 05 00 A5 00 09 3D 00. Accepted, so
+    // silent; the rate reads back.
+    static const uint8_t fast[] = {0x00, 0x09, 0x3D, 0x00};
+    frame(KMCMD_OP_SET_BAUD, fast, 4u);
+    expect_bytes("", 0u);
+    assert(kmcmd_baud() == KMCMD_BAUD_FAST);
+    EXPECT_FRAME(KMCMD_OP_GET_BAUD, NULL, 0u, 0xDE, 0xAD, 0x04, 0x00, 0xA4, 0x00, 0x09, 0x3D,
+                 0x00);
+    static const uint8_t bad[] = {0x80, 0x25, 0x00, 0x00};  // 9600
+    EXPECT_FRAME(KMCMD_OP_SET_BAUD, bad, 4u, 0xDE, 0xAD, 0x01, 0x00, 0xA5, 0xFF);
+    expect_line("km.baud()", "4000000\r\n>>> ");
+}
+
+static void test_binary_mouse_commands(void)
+{
+    setup();
+    static const uint8_t move[] = {0x2C, 0x01, 0xF6, 0xFF};  // 300, -10
+    frame(KMCMD_OP_MOVE, move, 4u);
+    expect_bytes("", 0u);
+    static const uint8_t wheel[] = {0xFE, 0xFF};  // -2
+    frame(KMCMD_OP_WHEEL, wheel, 2u);
+    expect_bytes("", 0u);
+    EXPECT_FRAME(KMCMD_OP_MOVING, NULL, 0u, 0xDE, 0xAD, 0x01, 0x00, 0x66, 0x01);
+    drain();
+    assert(total_dx() == 300 && total_dy() == -10);
+    EXPECT_FRAME(KMCMD_OP_MOVING, NULL, 0u, 0xDE, 0xAD, 0x01, 0x00, 0x66, 0x00);
+
+    // Buttons: SET silent; GET is the injected shadow, 0/1 only.
+    EXPECT_FRAME(KMCMD_OP_LEFT, NULL, 0u, 0xDE, 0xAD, 0x01, 0x00, 0x11, 0x00);
+    static const uint8_t press[] = {1u};
+    frame(KMCMD_OP_LEFT + 1u, press, 1u);  // right
+    expect_bytes("", 0u);
+    g_obs.buttons = 0x01u;  // physical left: not in the shadow
+    EXPECT_FRAME(KMCMD_OP_LEFT, NULL, 0u, 0xDE, 0xAD, 0x01, 0x00, 0x11, 0x00);
+    EXPECT_FRAME(KMCMD_OP_LEFT + 1u, NULL, 0u, 0xDE, 0xAD, 0x01, 0x00, 0x12, 0x01);
+    EXPECT_FRAME(KMCMD_OP_PHYS_BUTTONS, NULL, 0u, 0xDE, 0xAD, 0x01, 0x00, 0x55, 0x01);
+    static const uint8_t three[] = {3u};
+    EXPECT_FRAME(KMCMD_OP_LEFT, three, 1u, 0xDE, 0xAD, 0x01, 0x00, 0x11, 0xFF);
+
+    // Masks and LOCK.
+    frame(KMCMD_OP_LEFT_MASK, press, 1u);
+    expect_bytes("", 0u);
+    static const uint8_t t0[] = {0u};
+    EXPECT_FRAME(KMCMD_OP_LOCK, t0, 1u, 0xDE, 0xAD, 0x01, 0x00, 0x60, 0x01);
+    static const uint8_t lock_x[] = {5u, 1u};
+    EXPECT_FRAME(KMCMD_OP_LOCK, lock_x, 2u, 0xDE, 0xAD, 0x01, 0x00, 0x60, 0xFF);
+    static const uint8_t unlock_x[] = {5u, 0u};
+    frame(KMCMD_OP_LOCK, unlock_x, 2u);
+    expect_bytes("", 0u);
+    static const uint8_t masks[] = {0u, 0u, 0u, 0u};
+    EXPECT_FRAME(KMCMD_OP_MOVE_MASK, masks, 4u, 0xDE, 0xAD, 0x01, 0x00, 0x16, 0xFF);
+
+    // INJECT_SNAPSHOT: buttons, locks, then zeros to 40 bytes.
+    frame(KMCMD_OP_INJECT_SNAPSHOT, NULL, 0u);
+    assert(g_out_len == 5u + KMCMD_SNAPSHOT_SIZE);
+    static const uint8_t head[] = {0xDE, 0xAD, 40u, 0x00, 0x56, 0x02, 0x01, 0x00};
+    assert(memcmp(g_out, head, sizeof(head)) == 0);
+    for (uint32_t i = sizeof(head); i < g_out_len; ++i) {
+        assert(g_out[i] == 0u);
+    }
+}
+
+static void test_binary_click_and_pointer(void)
+{
+    setup();
+    // CLICK button [count [hold u16]]; hold 0 = random 35..75.
+    static const uint8_t click[] = {1u, 2u, 0x64, 0x00};
+    frame(KMCMD_OP_CLICK, click, 4u);
+    expect_bytes("", 0u);
+    drain();
+    assert(g_mask_count == 2u && g_mask_hold[0] == 100u && g_mask_time[1] - g_mask_time[0] == 200u);
+    static const uint8_t random_hold[] = {2u, 1u, 0x00, 0x00};
+    frame(KMCMD_OP_CLICK, random_hold, 4u);
+    expect_bytes("", 0u);
+    drain();
+    assert(g_mask_count == 3u && g_mask_hold[2] >= 35u && g_mask_hold[2] <= 75u);
+    static const uint8_t bad[] = {6u};
+    EXPECT_FRAME(KMCMD_OP_CLICK, bad, 1u, 0xDE, 0xAD, 0x01, 0x00, 0x61, 0xFF);
+
+    EXPECT_FRAME(KMCMD_OP_SCREEN, NULL, 0u, 0xDE, 0xAD, 0x04, 0x00, 0x64, 0x80, 0x07, 0x38, 0x04);
+    EXPECT_FRAME(KMCMD_OP_GETPOS, NULL, 0u, 0xDE, 0xAD, 0x04, 0x00, 0x63, 0xC0, 0x03, 0x1C, 0x02);
+    g_obs_follows = true;
+    static const uint8_t to[] = {0x0A, 0x00, 0x14, 0x00};  // 10, 20
+    frame(KMCMD_OP_MOVETO, to, 4u);
+    expect_bytes("", 0u);
+    drain();
+    EXPECT_FRAME(KMCMD_OP_GETPOS, NULL, 0u, 0xDE, 0xAD, 0x04, 0x00, 0x63, 0x0A, 0x00, 0x14, 0x00);
+}
+
+static void test_binary_settings_and_unsupported(void)
+{
+    setup();
+    EXPECT_FRAME(KMCMD_OP_AUTORELEASE, NULL, 0u, 0xDE, 0xAD, 0x04, 0x00, 0x6E, 0x00, 0x00, 0x00,
+                 0x00);
+    static const uint8_t ms[] = {0xF4, 0x01, 0x00, 0x00};  // 500
+    frame(KMCMD_OP_AUTORELEASE, ms, 4u);
+    expect_bytes("", 0u);
+    EXPECT_FRAME(KMCMD_OP_AUTORELEASE, NULL, 0u, 0xDE, 0xAD, 0x04, 0x00, 0x6E, 0xF4, 0x01, 0x00,
+                 0x00);
+    expect_line("km.autorelease()", "500\r\n>>> ");
+    frame(KMCMD_OP_HEARTBEAT, NULL, 0u);
+    expect_bytes("", 0u);
+    static const uint8_t one[] = {1u};
+    EXPECT_FRAME(KMCMD_OP_HEARTBEAT, one, 1u, 0xDE, 0xAD, 0x01, 0x00, 0x6F, 0xFF);
+
+    // INTERPOLATE: no smoothing in this hardware -- a fixed spread of 0.
+    EXPECT_FRAME(KMCMD_OP_INTERPOLATE, NULL, 0u, 0xDE, 0xAD, 0x01, 0x00, 0x1F, 0x00);
+    static const uint8_t zero[] = {0u};
+    EXPECT_FRAME(KMCMD_OP_INTERPOLATE, zero, 1u, 0xDE, 0xAD, 0x01, 0x00, 0x1F, 0x00);
+    static const uint8_t fifty[] = {50u};
+    EXPECT_FRAME(KMCMD_OP_INTERPOLATE, fifty, 1u, 0xDE, 0xAD, 0x01, 0x00, 0x1F, 0xFF);
+
+    // Keyboard, controller, CONNECT, FLICK, raw XY: rejected.
+    static const uint8_t key[] = {4u};
+    EXPECT_FRAME(0x20, key, 1u, 0xDE, 0xAD, 0x01, 0x00, 0x20, 0xFF);
+    EXPECT_FRAME(0x40, NULL, 0u, 0xDE, 0xAD, 0x01, 0x00, 0x40, 0xFF);
+    EXPECT_FRAME(0x09, NULL, 0u, 0xDE, 0xAD, 0x01, 0x00, 0x09, 0xFF);
+    EXPECT_FRAME(0x68, NULL, 0u, 0xDE, 0xAD, 0x01, 0x00, 0x68, 0xFF);
+    EXPECT_FRAME(0x69, NULL, 0u, 0xDE, 0xAD, 0x01, 0x00, 0x69, 0xFF);
+    // A known opcode with the wrong length, and an over-long payload.
+    EXPECT_FRAME(KMCMD_OP_MOVE, key, 1u, 0xDE, 0xAD, 0x01, 0x00, 0x18, 0xFF);
+    EXPECT_FRAME(KMCMD_OP_MOVE, NULL, KMCMD_FRAME_PAYLOAD_MAX + 1u, 0xDE, 0xAD, 0x01, 0x00, 0x18,
+                 0xFF);
+    assert(kmcmd_frames() == 15u);
+}
+
+// --- pad.* ------------------------------------------------------------------------
+
+static void test_pad_namespace(void)
+{
+    setup();
+    // On a mouse, pad.* is refused and km.* works; MAKCU never sends pad.*.
+    expect_line("pad.lx(100)", "ERR\r\n>>> ");
+    g_device_class = KMCMD_DEVICE_PAD;
+    expect_line("pad.lx(100)", "");
+    assert(g_abs_count == 1u && g_abs_masks[0] == 0x01u && g_abs_values[0][KMCMD_PAD_LX] == 100);
+    expect_line("pad.lx()", "100\r\n>>> ");
+    expect_line("pad.lx(100)", "");  // unchanged: no frame
+    assert(g_abs_count == 1u);
+    expect_line("pad.hat(9)", "ERR\r\n>>> ");
+    expect_line("pad.hat()", "8\r\n>>> ");
+    expect_line("pad.lx(40000)", "ERR\r\n>>> ");
+    expect_line("pad.btn(3,1)", "");
+    drain();
+    assert(g_mask_count == 1u && g_mask_writes[0] == 0x04u);
+    expect_line("pad.release()", "");
+    assert(g_abs_count == 2u && g_abs_masks[1] == 0u);
+    expect_line("pad.hold(50)", "");
+    assert(g_abs_hold_ms == 50u);
+    g_refuse_after = 0u;
+    expect_line("pad.ly(5)", "ERR\r\n>>> ");
+    assert(strcmp(kmcmd_last_refusal(), "busy") == 0);
+    g_refuse_after = 0xFFFFFFFFu;
+    expect_line("pad.bogus()", "ERR\r\n>>> ");
+    expect_line("km.move(1,1)", "ERR\r\n>>> ");
+}
+
+static void test_counters(void)
 {
     setup();
     line("km.move(1,1)");
-    line("km.left(1)");
-    assert(kmcmd_accepted() == 2u);
-    assert(kmcmd_refused() == 0u);
-
-    line("km.moveto(1,1)");
-    line("km.lock_mx(1)");
+    line("km.left()");
+    line("km.bogus()");
+    frame(KMCMD_OP_GET_BAUD, NULL, 0u);
+    frame(0x20, NULL, 0u);
+    assert(kmcmd_accepted() == 3u);
     assert(kmcmd_refused() == 2u);
-    assert(kmcmd_accepted() == 2u);
+    assert(kmcmd_frames() == 2u);
 }
 
 int main(void)
 {
-    // Must be first: it is the only point at which BSS defaults are visible.
-    test_defaults_are_correct_before_init();
+    test_defaults_are_correct_before_init();  // must be first
 
-    test_non_km_lines_fall_through();
-    test_prefix_is_optional();
-    test_unknown_km_command_is_refused_not_passed_on();
-    test_whitespace_and_signs();
-    test_malformed_lines_are_refused();
+    test_version_probe();
+    test_queries_answer_result_then_prompt();
+    test_mutations_are_silent_with_echo_off();
+    test_echo_on_echoes_the_line();
+    test_errors_are_err();
+    test_blank_lines_get_no_reply();
+    test_tolerant_parser();
+    test_kmbox_and_off_modes();
+    test_reply_is_bounded();
+
+    test_button_query_reports_ownership();
+    test_button_changes_wait_for_a_free_slot();
+    test_click_count_and_hold();
+    test_click_on_a_held_button_restores_it();
+    test_masks_and_locks();
+
+    test_buttons_stream();
+    test_binary_input_stream();
 
     test_large_move_is_split_and_sums_exactly();
-    test_move_is_refused_when_only_buttons_are_wired();
-    test_mouse_commands_are_refused_on_a_device_with_no_mouse();
-    test_nosink_beats_nomouse();
-    test_pending_counts_tracks_the_undrained_budget();
-    test_step_emits_at_most_one_relative_per_call();
-    test_small_move_is_one_step();
     test_segments_subdivide();
-    test_bezier_arguments_are_accepted_as_a_straight_line();
-    test_absolute_move_is_refused();
+    test_wheel_is_one_notch_per_step();
+    test_a_refusing_sink_keeps_the_budget();
+    test_refusals_by_device_and_link();
 
-    test_motion_before_the_map_is_committed_is_refused();
-    test_a_refusing_sink_does_not_lose_the_budget();
-    test_link_loss_discards_the_budget();
+    test_getpos_screen_moveto();
+    test_silent_moves_clicks_and_returns();
+    test_getpos_without_telemetry_counts_own_motion();
 
-    test_button_state_commands();
-    test_unchanged_button_state_is_acked_without_a_frame();
-    test_unchanged_button_lock_is_acked_without_a_frame();
-    test_silent_release_does_not_emit();
-    test_release_after_silent_release_still_emits();
-    test_button_query_does_not_emit();
-    test_click_presses_and_releases();
-    test_click_delay_becomes_hold_ms();
-    test_click_hold_is_clamped_not_wrapped();
-    test_click_rejects_an_unknown_button();
+    test_baud();
+    test_autorelease_and_heartbeat();
 
-    test_wheel_is_one_notch_per_step_but_keeps_the_total();
-    test_pan_is_accepted();
-    test_move_and_wheel_share_a_step();
+    test_binary_identity_and_versions();
+    test_binary_baud_frames();
+    test_binary_mouse_commands();
+    test_binary_click_and_pointer();
+    test_binary_settings_and_unsupported();
 
-    test_button_locks_reach_the_physical_mask();
-    test_axis_locks_are_refused();
-    test_catch_is_refused();
-    test_keyboard_commands_are_refused();
-
-    test_makcu_mode_acks_setters_with_the_prompt();
-    test_kmbox_mode_is_silent_on_accepted_setters();
-    test_refusals_are_reported_even_in_kmbox_mode();
-    test_echo_off_suppresses_acks_only();
-    test_off_mode_passes_everything_through();
-    test_version_answers_locally();
-
-    test_no_sink_is_survivable();
-    test_reply_buffer_is_never_overrun();
-    test_pad_axis_setters_hold_one_channel_and_resend_the_vector();
-    test_pad_hat_accepts_0_to_8_only();
-    test_pad_unchanged_setter_is_acked_without_a_frame();
-    test_pad_release_sends_mask_zero_and_keeps_the_values();
-    test_pad_refused_setter_rolls_back();
-    test_pad_btn_reuses_the_button_mask();
-    test_pad_hold_arms_the_sink_timer_and_clears_the_mirror();
-    test_pad_setter_during_hold_keeps_the_other_channels();
-    test_timed_click_on_a_held_button_leaves_it_releasable();
-    test_timed_click_after_a_silent_release_restores_the_sent_mask();
-    test_click_keeps_the_previous_clicks_release();
-    test_negative_budget_saturates_negatable();
-    test_huge_move_budgets_saturate();
-    test_pad_getters_answer_the_held_state();
-    test_pad_and_mouse_refusal_matrix();
-    test_pad_namespace_framing_and_mode_gate();
-    test_pad_link_loss_clears_the_held_vector();
-    test_counters_separate_accepted_from_refused();
+    test_pad_namespace();
+    test_counters();
 
     printf("kmcmd_test: all cases passed\n");
     return 0;
