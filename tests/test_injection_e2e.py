@@ -1,6 +1,7 @@
 import zlib
 from dataclasses import replace
 
+import pytest
 from _descriptor_store_helpers import seed_descriptor
 from amaranth import Elaboratable, Module
 from amaranth.sim import Simulator
@@ -1759,11 +1760,12 @@ def test_millisecond_count_follows_frames_at_full_speed_and_microframes_at_high_
     run_simulation(bench)
 
 
-def _timed_click_on_an_idle_mouse(*, high_speed: bool) -> None:
+def _timed_click_on_an_idle_mouse(*, high_speed: bool, phase: int, hold_ms: int) -> None:
     # The mouse NAKs while idle, so no native report arrives after the press.
     # The hold is counted in host frame time, not reports, so the release
-    # still goes out on time: 3 ms is 3 frames at Full Speed and 24
-    # microframes at High Speed.
+    # still goes out on time. ``phase`` frame ticks pass before the press, so
+    # at High Speed it lands anywhere in the millisecond; however it lands,
+    # the hold lasts more than ``hold_ms`` and at most one millisecond more.
     ticks_per_ms = 8 if high_speed else 1
 
     async def bench(ctx, harness) -> None:
@@ -1775,6 +1777,7 @@ def _timed_click_on_an_idle_mouse(*, high_speed: bool) -> None:
             harness,
             _mouse_entries(descriptor_generation=ctx.get(harness.store.descriptor_generation)),
         )
+        await _pulse_sof(ctx, plane, phase)
         payload = ButtonStatePayload(
             lease_generation=1,
             map_generation=1,
@@ -1785,7 +1788,7 @@ def _timed_click_on_an_idle_mouse(*, high_speed: bool) -> None:
             report_id=0,
             flags=0,
             buttons=1,
-            hold_ms=3,
+            hold_ms=hold_ms,
         ).to_bytes()
         await send_rx(ctx, plane, INJ_TYPE_BUTTON_STATE, payload, sequence=0x51)
         assert await drain_output(ctx, plane, 2) == bytes([0x01, 0x00])
@@ -1793,18 +1796,35 @@ def _timed_click_on_an_idle_mouse(*, high_speed: bool) -> None:
         assert ctx.get(plane.command_commit_count) == 1
 
         ctx.set(plane.output_ready, 1)
-        await _pulse_sof(ctx, plane, 3 * ticks_per_ms - 1)
-        ctx.set(plane.sof_tick, 1)
-        await ctx.tick("usb")
-        ctx.set(plane.sof_tick, 0)
+        ticks = 0
+        for ticks in range(1, (hold_ms + 2) * ticks_per_ms + 1):  # noqa: B007
+            ctx.set(plane.sof_tick, 1)
+            await ctx.tick("usb")
+            ctx.set(plane.sof_tick, 0)
+            released = False
+            for _ in range(400):
+                if ctx.get(plane.output_valid):
+                    released = True
+                    break
+                await ctx.tick("usb")
+            if released:
+                break
+        else:
+            raise AssertionError("the timed click was never released")
+        assert hold_ms * ticks_per_ms < ticks <= (hold_ms + 1) * ticks_per_ms, ticks
         assert await drain_output(ctx, plane, 2) == bytes([0x00, 0x00])
 
     run_simulation(bench)
 
 
-def test_a_timed_click_on_an_idle_full_speed_mouse_releases_after_its_hold() -> None:
-    _timed_click_on_an_idle_mouse(high_speed=False)
+@pytest.mark.parametrize("hold_ms", [1, 3])
+def test_a_timed_click_on_an_idle_full_speed_mouse_releases_after_its_hold(hold_ms) -> None:
+    _timed_click_on_an_idle_mouse(high_speed=False, phase=0, hold_ms=hold_ms)
 
 
-def test_a_timed_click_on_an_idle_high_speed_mouse_releases_after_its_hold() -> None:
-    _timed_click_on_an_idle_mouse(high_speed=True)
+@pytest.mark.parametrize("phase", [0, 3, 7])
+@pytest.mark.parametrize("hold_ms", [1, 3])
+def test_a_timed_click_on_an_idle_high_speed_mouse_releases_after_its_hold(phase, hold_ms) -> None:
+    # Phase 7 is the worst case: the count ticks one microframe after the
+    # press. Counting from it alone ended a 1 ms hold 125 us later.
+    _timed_click_on_an_idle_mouse(high_speed=True, phase=phase, hold_ms=hold_ms)

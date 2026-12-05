@@ -2,6 +2,7 @@ import random
 import zlib
 from dataclasses import replace
 
+import pytest
 from amaranth import Elaboratable, Module
 from amaranth.back import rtlil
 from amaranth.sim import Simulator
@@ -189,6 +190,15 @@ async def wait_for_output(ctx, engine) -> None:
             return
         await ctx.tick("usb")
     raise AssertionError("output report did not become available")
+
+
+async def assert_no_release_this_tick(ctx, engine) -> None:
+    """Pulse a SOF and check nothing comes out. The scan that would carry a
+    release reports about 16 cycles after the SOF, so wait well past that."""
+    await pulse_sof(ctx, engine)
+    for _ in range(400):
+        await ctx.tick("usb")
+        assert not ctx.get(engine.output_valid), "released a tick early"
 
 
 def insert_bits(payload: bytearray, offset: int, width: int, value: int) -> None:
@@ -1032,7 +1042,7 @@ def test_click_release_waits_for_the_millisecond_count() -> None:
 
     async def bench(ctx) -> None:
         await commit_map(ctx, harness.map_store, [entry])
-        ctx.set(engine.millisecond_count, 10)
+        ctx.set(engine.millisecond_count, 9)  # a 2 ms hold ends 3 counts on: (N, N+1] ms
         ctx.set(engine.button_valid, 1)
         ctx.set(engine.button_interface, 0)
         ctx.set(engine.button_endpoint, 1)
@@ -1049,10 +1059,7 @@ def test_click_release_waits_for_the_millisecond_count() -> None:
         assert ctx.get(engine.injected_buttons) == 1
 
         ctx.set(engine.millisecond_count, 11)
-        await pulse_sof(ctx, engine)
-        for _ in range(8):
-            await ctx.tick("usb")
-            assert not ctx.get(engine.output_valid)
+        await assert_no_release_this_tick(ctx, engine)
         assert ctx.get(engine.injected_buttons) == 1
 
         ctx.set(engine.millisecond_count, 12)
@@ -1585,7 +1592,7 @@ def test_click_release_count_wraps_from_u32_max_to_zero() -> None:
 
     async def bench(ctx) -> None:
         await commit_map(ctx, harness.map_store, [entry])
-        ctx.set(engine.millisecond_count, 0xFFFF_FFFE)
+        ctx.set(engine.millisecond_count, 0xFFFF_FFFD)
         ctx.set(engine.button_valid, 1)
         ctx.set(engine.button_interface, 0)
         ctx.set(engine.button_endpoint, 1)
@@ -1599,10 +1606,7 @@ def test_click_release_count_wraps_from_u32_max_to_zero() -> None:
         assert pressed == bytes([1])
 
         ctx.set(engine.millisecond_count, 0xFFFF_FFFF)
-        await pulse_sof(ctx, engine)
-        for _ in range(8):
-            await ctx.tick("usb")
-            assert not ctx.get(engine.output_valid)
+        await assert_no_release_this_tick(ctx, engine)
 
         ctx.set(engine.millisecond_count, 0)
         await pulse_sof(ctx, engine)
@@ -2254,7 +2258,7 @@ def test_timed_click_release_restores_the_buttons_held_before_it() -> None:
 
     async def bench(ctx) -> None:
         await commit_map(ctx, harness.map_store, _buttons_x_entries())
-        ctx.set(engine.millisecond_count, 10)
+        ctx.set(engine.millisecond_count, 9)
 
         _set_button_state(ctx, engine, 0b01, sequence=0x71)
         await pulse_sof(ctx, engine)
@@ -2271,6 +2275,9 @@ def test_timed_click_release_restores_the_buttons_held_before_it() -> None:
         ctx.set(engine.button_valid, 0)
         assert clicked == bytes([0b11, 0x00])
         assert acknowledgements == {"button"}
+
+        ctx.set(engine.millisecond_count, 11)
+        await assert_no_release_this_tick(ctx, engine)
 
         ctx.set(engine.millisecond_count, 12)
         await pulse_sof(ctx, engine)
@@ -2290,6 +2297,50 @@ def test_timed_click_release_restores_the_buttons_held_before_it() -> None:
     simulation.run()
 
 
+@pytest.mark.parametrize("offset", range(8))
+def test_an_sof_during_a_command_scan_still_paces_the_click_release(offset: int) -> None:
+    # A command's scan can run at any point in a frame. An SOF that landed
+    # during one was dropped, so that frame's paced work (here, the release of
+    # a timed click that was due) waited for the next SOF.
+    harness = InjectionHarness()
+    engine = harness.engine
+    simulation = Simulator(harness)
+    simulation.add_clock(1e-6, domain="usb")
+
+    async def bench(ctx) -> None:
+        await commit_map(ctx, harness.map_store, _buttons_x_entries())
+        ctx.set(engine.millisecond_count, 9)
+        _set_button_state(ctx, engine, 0b01, sequence=0x91)
+        ctx.set(engine.button_hold_ms, 2)
+        await pulse_sof(ctx, engine)
+        await wait_for_output(ctx, engine)
+        pressed, _ = await drain_report(ctx, engine, 2)
+        ctx.set(engine.button_valid, 0)
+        assert pressed == bytes([0b01, 0x00])
+        for _ in range(50):
+            await ctx.tick("usb")
+
+        ctx.set(engine.millisecond_count, 12)
+        # A command for an interface no layout carries: scanned, unserved.
+        _set_button_state(ctx, engine, 0b10, sequence=0x92)
+        ctx.set(engine.button_interface, 7)
+        for _ in range(offset):
+            await ctx.tick("usb")
+        await pulse_sof(ctx, engine)
+        for _ in range(400):
+            await ctx.tick("usb")
+            if ctx.get(engine.command_unserved):
+                ctx.set(engine.button_valid, 0)
+            if ctx.get(engine.output_valid):
+                break
+        assert ctx.get(engine.output_valid), f"release lost with the SOF at offset {offset}"
+        released, _ = await drain_report(ctx, engine, 2)
+        assert released == bytes([0x00, 0x00])
+
+    simulation.add_testbench(bench)
+    simulation.run()
+
+
 def test_overlapping_timed_clicks_release_to_the_pre_click_baseline() -> None:
     # A second timed click while the first is held cuts the first short (kmcmd
     # sends s_buttons | click2, and s_buttons never carried click1). Its release
@@ -2301,7 +2352,7 @@ def test_overlapping_timed_clicks_release_to_the_pre_click_baseline() -> None:
 
     async def bench(ctx) -> None:
         await commit_map(ctx, harness.map_store, _buttons_x_entries())
-        ctx.set(engine.millisecond_count, 10)
+        ctx.set(engine.millisecond_count, 9)
 
         _set_button_state(ctx, engine, 0b01, sequence=0x81)
         ctx.set(engine.button_hold_ms, 50)
@@ -2318,6 +2369,9 @@ def test_overlapping_timed_clicks_release_to_the_pre_click_baseline() -> None:
         second, _ = await drain_report(ctx, engine, 2)
         ctx.set(engine.button_valid, 0)
         assert second == bytes([0b10, 0x00])
+
+        ctx.set(engine.millisecond_count, 11)
+        await assert_no_release_this_tick(ctx, engine)
 
         ctx.set(engine.millisecond_count, 12)
         await pulse_sof(ctx, engine)

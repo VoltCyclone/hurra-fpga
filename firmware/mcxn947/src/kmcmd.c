@@ -615,10 +615,14 @@ static void handle_move(reply_t *reply, const char *name, const int32_t *args, u
         }
         // Floor division: a step of at most widest / segments takes at least
         // `segments` steps. Rounding up (65 over 64 segments gave a cap of 2)
-        // drained in fewer steps than were asked for. Below 1 the field bound
-        // stands, and a short move simply takes |widest| steps.
-        const int32_t per_segment = widest / segments;
-        if (per_segment >= 1 && per_segment < cap) {
+        // drained in fewer steps than were asked for. A move shorter than its
+        // segment count floors to 0; steps of 1 are as fine as it can be cut,
+        // so it takes |widest| steps.
+        int32_t per_segment = widest / segments;
+        if (per_segment < 1) {
+            per_segment = 1;
+        }
+        if (per_segment < cap) {
             cap = per_segment;
         }
     }
@@ -851,9 +855,12 @@ static bool send_absolute(reply_t *reply, const char *name, const int32_t *args,
         return true;
     }
     // resolve_pad_hold() ran just before, so a pending hold here is one the
-    // sink reported as running; the sink checks it still is as it enqueues.
+    // sink reported as running; the sink checks it still is as it enqueues,
+    // so a timer that ran out in between cannot be undone by re-sending the
+    // held vector. A release holds nothing, so it needs no such check.
+    const bool expect_hold = s_abs_hold_pending && s_abs_mask != 0u;
     if (s_ops.absolute == NULL ||
-        !s_ops.absolute(s_ops.ctx, s_abs_mask, s_abs_values, s_abs_hold_pending)) {
+        !s_ops.absolute(s_ops.ctx, s_abs_mask, s_abs_values, expect_hold)) {
         s_abs_mask = previous_mask;
         memcpy(s_abs_values, previous_values, sizeof(s_abs_values));
         s_dropped++;

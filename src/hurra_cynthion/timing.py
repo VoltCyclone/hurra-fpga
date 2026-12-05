@@ -16,6 +16,7 @@ class HostTiming:
     chirp_detect_cycles: int
     chirp_drive_cycles: int
     chirp_timeout_cycles: int
+    chirp_end_timeout_cycles: int
     chirp_tail_cycles: int
     reset_recovery_cycles: int
     address_recovery_cycles: int
@@ -23,8 +24,14 @@ class HostTiming:
     transaction_timeout_cycles: int
     interpacket_delay_cycles: int
     hs_interpacket_delay_cycles: int
+    ls_interpacket_delay_cycles: int
     max_transport_errors: int
     control_nak_timeout_cycles: int
+
+    def __post_init__(self) -> None:
+        # A chirp found late in its window must still have time to end.
+        if self.chirp_end_timeout_cycles < self.chirp_timeout_cycles:
+            raise ValueError("chirp_end_timeout_cycles is shorter than chirp_timeout_cycles")
 
     @classmethod
     def hardware(cls, clock_hz: int = 60_000_000) -> "HostTiming":
@@ -60,6 +67,11 @@ class HostTiming:
             # chirping within 7.3 ms of the reset (T_UCH); 7.5 ms covers it
             # with margin and still leaves most of the 50 ms reset window.
             chirp_timeout_cycles=max(1, (clock_hz * 3) // 400),
+            # How long into the reset the device chirp may still be running.
+            # It must end by 7 ms (T_UCHEND, USB 2.0 Table 7-14); 10 ms gives
+            # margin. A K that outlasts it is not a chirp, so give up on High
+            # Speed rather than wait for its end forever.
+            chirp_end_timeout_cycles=max(1, clock_hz // 100),
             # SE0 tail at the end of the reset, after the host stops
             # chirping. USB 2.0 section 7.1.7.5 requires the host to keep
             # alternating K and J until 100-500 us before the reset ends and
@@ -104,6 +116,10 @@ class HostTiming:
             # is 32 HS bit times, inside the 8-192 bit-time interpacket window
             # of USB 2.0 section 7.1.18.2.
             hs_interpacket_delay_cycles=12,
+            # Low Speed is the Full Speed case at an eighth of the bit rate:
+            # the same ~40 bit times of token serialisation and gap, at 40
+            # clocks per Low Speed bit (1.5 Mb/s).
+            ls_interpacket_delay_cycles=40 * max(1, clock_hz // 1_500_000),
             max_transport_errors=3,
             control_nak_timeout_cycles=max(1, clock_hz // 2),
         )
@@ -121,6 +137,7 @@ class HostTiming:
             chirp_detect_cycles=2,
             chirp_drive_cycles=3,
             chirp_timeout_cycles=8,
+            chirp_end_timeout_cycles=16,
             chirp_tail_cycles=4,
             reset_recovery_cycles=3,
             address_recovery_cycles=2,
@@ -128,6 +145,7 @@ class HostTiming:
             transaction_timeout_cycles=8,
             interpacket_delay_cycles=1,
             hs_interpacket_delay_cycles=1,
+            ls_interpacket_delay_cycles=1,
             max_transport_errors=3,
             control_nak_timeout_cycles=32,
         )

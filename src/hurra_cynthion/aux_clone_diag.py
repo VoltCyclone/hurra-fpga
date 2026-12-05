@@ -113,6 +113,10 @@ class AuxCloneDiagnosticTop(Elaboratable):
 
         aux_phy = platform.request("aux_phy")
         m.submodules.aux_utmi = aux_utmi = UTMITranslator(ulpi=aux_phy)
+        # Handing LUNA a translator rather than the ULPI pins puts it on its
+        # always-Full-Speed path, so this image presents every device to the PC
+        # at Full Speed, a Low Speed one included. Use the production image to
+        # check Low Speed presentation.
         m.submodules.device = device = MouseCloneDevice(bus=aux_utmi, store=host.descriptor_store)
         m.submodules.state = state = AuxCloneDebugState()
 

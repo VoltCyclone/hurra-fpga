@@ -28,6 +28,11 @@ class USBTokenGenerator(Elaboratable):
         self.address = Signal(7)
         self.endpoint = Signal(4)
         self.frame = Signal(11)
+        #: Send the PID byte alone and end the packet. A USB3343 in Low Speed
+        #: host mode answers an SOF PID with a keep-alive, two LS bit times of
+        #: SE0, instead of an SOF packet (USB334x section 6.4.1.2), so at Low
+        #: Speed the SOF is issued this way. Sampled with ``start``.
+        self.pid_only = Signal()
 
         self.tx_valid = Signal()
         self.tx_ready = Signal()
@@ -43,6 +48,7 @@ class USBTokenGenerator(Elaboratable):
         sending = Signal()
         byte_index = Signal(range(3))
         packet = Signal(24)
+        last_index = Signal(range(3))
 
         payload = Mux(self.pid == SOF_PID, self.frame, Cat(self.address, self.endpoint))
         crc = _usb_crc5_value(module, payload)
@@ -61,11 +67,12 @@ class USBTokenGenerator(Elaboratable):
             with module.If(self.start):
                 module.d.sync += [
                     packet.eq(Cat(self.pid, ~self.pid, payload, crc)),
+                    last_index.eq(Mux(self.pid_only, 0, 2)),
                     byte_index.eq(0),
                     sending.eq(1),
                 ]
         with module.Elif(self.tx_ready):
-            with module.If(byte_index == 2):
+            with module.If(byte_index == last_index):
                 module.d.sync += [
                     sending.eq(0),
                     self.done.eq(1),

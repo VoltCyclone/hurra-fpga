@@ -30,11 +30,18 @@ SET_CONFIGURATION = 9
 MAX_ENUM_ATTEMPTS = 6
 
 
-#: UTMI ``line_state`` encodings. K and J are swapped between Full and Low
-#: Speed; this host is Full/High Speed only, so these are the FS/HS senses.
+#: UTMI ``line_state`` encodings: raw D+ (bit 0) and D- (bit 1). K and J are
+#: swapped between Full and Low Speed. These are the FS/HS senses; a Low Speed
+#: device idles with D- high, which is ``_LINE_STATE_LS_J``.
 _LINE_STATE_SE0 = 0b00
 _LINE_STATE_J = 0b01
 _LINE_STATE_K = 0b10
+_LINE_STATE_LS_J = 0b10
+
+#: ULPI XcvrSelect values (USB334x Table 5.1).
+_XCVR_HIGH_SPEED = 0b00
+_XCVR_FULL_SPEED = 0b01
+_XCVR_LOW_SPEED = 0b10
 
 #: K-J pairs the host drives during its chirp. USB 2.0 section 7.1.7.5 requires
 #: at least three before the device may conclude the host is High Speed capable.
@@ -114,6 +121,12 @@ class BoundedMouseEnumerator(Elaboratable):
         #: a retry re-runs the bus reset, which is when speed is negotiated, so
         #: the previous result must not carry over.
         self.high_speed = Signal()
+        #: The device attached with a Low Speed pull-up (D- high at idle).
+        #: Latched at attach, since a Low Speed device never chirps and its
+        #: speed is fixed by its pull-up; cleared on detach.
+        self.low_speed = Signal()
+        #: LUNA ``USBSpeed`` encoding of the above: 0 High, 1 Full, 2 Low.
+        self.speed = Signal(2)
         # Endpoint table: one row per captured interrupt-IN endpoint across all
         # HID interfaces of the composite device.
         self.ep_count = Signal(range(MAX_ENDPOINTS + 1))
@@ -192,7 +205,19 @@ class BoundedMouseEnumerator(Elaboratable):
         power_counter = Signal(range(timing.vbus_discharge_cycles + 1))
         attach_counter = Signal(range(timing.attach_stable_cycles + 1))
         attach_state = Signal(2)
-        reset_counter = Signal(range(timing.reset_cycles + 1))
+        # Also compared against both chirp deadlines, which a short simulation
+        # reset can be shorter than; a counter sized for the reset alone wraps
+        # before reaching them.
+        reset_counter = Signal(
+            range(
+                max(
+                    timing.reset_cycles,
+                    timing.chirp_timeout_cycles,
+                    timing.chirp_end_timeout_cycles,
+                )
+                + 1
+            )
+        )
         reset_recovery_counter = Signal(range(timing.reset_recovery_cycles + 1))
         address_recovery_counter = Signal(range(timing.address_recovery_cycles + 1))
         detach_counter = Signal(range(timing.detach_stable_cycles + 1))
@@ -217,6 +242,13 @@ class BoundedMouseEnumerator(Elaboratable):
         # as the device dropping its pull-up.
         nonj_tolerance_cycles = timing.frame_cycles
         nonj_counter = Signal(range(nonj_tolerance_cycles + 1))
+        # Recovery saw the other speed's idle held for a detach's deglitch time.
+        # One sample is not enough: a Full Speed K reads the same as Low Speed
+        # idle, and the host's own SOF puts a K on the bus every frame. No K
+        # inside a packet outlasts the deglitch, since bit stuffing caps a run
+        # at seven bits.
+        other_idle_counter = Signal(range(timing.detach_stable_cycles + 1))
+        other_idle_held = Signal()
 
         byte_count = Signal(16)
         declared_length = Signal(16)
@@ -308,7 +340,17 @@ class BoundedMouseEnumerator(Elaboratable):
         )
         # The idle bus is a J at Full Speed, held there by the device's pull-up,
         # and SE0 at High Speed.
-        idle_line_state = Mux(self.high_speed, _LINE_STATE_SE0, _LINE_STATE_J)
+        # A Low Speed interrupt endpoint carries at most 8 bytes (USB 2.0
+        # 5.7.3); the clone re-presents the device at its own speed, where a
+        # larger one would not enumerate.
+        max_interrupt_packet = Mux(self.low_speed, 8, MAX_PACKET_SIZE)
+        # Low Speed idles with D- high, the inverse of Full Speed.
+        idle_line_state = Mux(
+            self.high_speed,
+            _LINE_STATE_SE0,
+            Mux(self.low_speed, _LINE_STATE_LS_J, _LINE_STATE_J),
+        )
+        m.d.comb += self.speed.eq(Mux(self.high_speed, 0, Mux(self.low_speed, 2, 1)))
 
         m.d.comb += [
             self.target_discharge.eq(0),
@@ -317,10 +359,18 @@ class BoundedMouseEnumerator(Elaboratable):
             self.dm_pulldown.eq(1),
             # Normal operation at the negotiated speed. Full Speed selects the
             # FS transceiver and presents FS termination; High Speed selects the
-            # HS transceiver and HS termination. This default is what puts the
-            # link into High Speed once the chirp handshake has succeeded, since
-            # every state that does not override it inherits it.
-            self.phy_xcvr_select.eq(~self.high_speed),
+            # HS transceiver and HS termination; Low Speed selects the LS
+            # transceiver with TermSelect 1, which with the pull-downs above is
+            # the USB334x's Host LS setting (Table 5.1). This default is what
+            # puts the link into High Speed once the chirp handshake has
+            # succeeded, since every state that does not override it inherits it.
+            self.phy_xcvr_select.eq(
+                Mux(
+                    self.high_speed,
+                    _XCVR_HIGH_SPEED,
+                    Mux(self.low_speed, _XCVR_LOW_SPEED, _XCVR_FULL_SPEED),
+                )
+            ),
             self.phy_term_select.eq(~self.high_speed),
             self.phy_op_mode.eq(0),
             self.chirp_tx_valid.eq(0),
@@ -366,6 +416,7 @@ class BoundedMouseEnumerator(Elaboratable):
                 self.out_ignored.eq(0),
                 self.traffic_enable.eq(0),
                 self.high_speed.eq(0),
+                self.low_speed.eq(0),
                 detach_counter.eq(0),
             ]
 
@@ -462,7 +513,7 @@ class BoundedMouseEnumerator(Elaboratable):
             with m.Elif(store.capture_overflow):
                 fail(HostError.OVERSIZED_DESCRIPTOR)
 
-        with m.FSM(domain="usb"):
+        with m.FSM(domain="usb") as fsm:
             with m.State("POWER_OFF"):
                 m.d.usb += powered.eq(0)
                 with m.If(self.enable):
@@ -503,12 +554,18 @@ class BoundedMouseEnumerator(Elaboratable):
                         ]
                     with m.Elif(attach_counter == timing.attach_stable_cycles - 1):
                         m.d.usb += attach_counter.eq(0)
-                        with m.If(self.line_state != 1):
+                        # J (D+ high) is a Full or High Speed pull-up, D- high
+                        # a Low Speed one. SE1 is no device at all.
+                        with m.If(
+                            (self.line_state != _LINE_STATE_J)
+                            & (self.line_state != _LINE_STATE_LS_J)
+                        ):
                             m.d.usb += self.error_code.eq(HostError.UNSUPPORTED_SPEED.value)
                             m.next = "ERROR"
                         with m.Else():
                             clear_session()
                             m.d.usb += [
+                                self.low_speed.eq(self.line_state == _LINE_STATE_LS_J),
                                 self.connected.eq(1),
                                 self.enumerating.eq(1),
                                 self.error_code.eq(HostError.NONE.value),
@@ -540,7 +597,9 @@ class BoundedMouseEnumerator(Elaboratable):
                 drive_chirp_mode()
                 with m.If(~self.enable | ~powered):
                     go_detached()
-                with m.Elif(reset_counter == timing.reset_cycles - 1):
+                # >=: the chirp states count the reset too, and the host's last
+                # J can carry it past the end.
+                with m.Elif(reset_counter >= timing.reset_cycles - 1):
                     m.d.usb += [
                         reset_counter.eq(0),
                         reset_recovery_counter.eq(0),
@@ -553,7 +612,9 @@ class BoundedMouseEnumerator(Elaboratable):
                     # Speed capable device chirps K for 1-7 ms starting shortly
                     # after it sees the reset; a Full Speed device never does,
                     # which is the common case and costs only the wait.
-                    with m.If(~chirp_done & ~self.force_full_speed):
+                    # A Low Speed device never chirps, and its idle J reads
+                    # as the K a chirp is detected by.
+                    with m.If(~chirp_done & ~self.force_full_speed & ~self.low_speed):
                         with m.If(self.line_state == _LINE_STATE_K):
                             with m.If(chirp_counter >= timing.chirp_detect_cycles - 1):
                                 m.d.usb += [chirp_counter.eq(0), chirp_pairs.eq(0)]
@@ -578,8 +639,16 @@ class BoundedMouseEnumerator(Elaboratable):
             # detect the chirp, so a momentary dip does not end it early.
             with m.State("CHIRP_AWAIT_DEVICE_END"):
                 drive_chirp_mode()
+                # The reset runs on while the device chirps, so reset_counter
+                # keeps measuring from its start.
+                m.d.usb += reset_counter.eq(reset_counter + 1)
                 with m.If(~self.enable | ~powered):
                     go_detached()
+                with m.Elif(reset_counter >= timing.chirp_end_timeout_cycles - 1):
+                    # A K this long is no chirp: a stuck line, or a device that
+                    # is not High Speed. Finish the reset at Full Speed.
+                    m.d.usb += [chirp_counter.eq(0), chirp_done.eq(1)]
+                    m.next = "BUS_RESET"
                 with m.Elif(self.line_state != _LINE_STATE_K):
                     with m.If(chirp_counter >= timing.chirp_detect_cycles - 1):
                         m.d.usb += chirp_counter.eq(0)
@@ -653,13 +722,31 @@ class BoundedMouseEnumerator(Elaboratable):
                 # while it comes up, and needs a long margin before the first
                 # SETUP. Enabling traffic here starts SOF immediately.
                 m.d.usb += [self.traffic_enable.eq(1), recovery_wait.eq(recovery_wait + 1)]
+                other_idle = Mux(self.low_speed, _LINE_STATE_J, _LINE_STATE_LS_J)
+                with m.If(self.line_state != other_idle):
+                    m.d.usb += other_idle_counter.eq(0)
+                with m.Elif(other_idle_counter == timing.detach_stable_cycles - 1):
+                    m.d.usb += other_idle_held.eq(1)
+                with m.Else():
+                    m.d.usb += other_idle_counter.eq(other_idle_counter + 1)
                 with m.If(~self.enable):
                     go_detached()
                 with m.Elif(recovery_wait == recovery_timeout_cycles - 1):
                     # The device never presented a stable J within the budget.
                     # Re-reset and retry the whole enumeration rather than hang;
                     # give up only after the attempts are exhausted.
-                    with m.If(enum_attempt < MAX_ENUM_ATTEMPTS - 1):
+                    with m.If(
+                        ~self.high_speed & other_idle_held & (enum_attempt < MAX_ENUM_ATTEMPTS - 1)
+                    ):
+                        # The other speed's idle: the device was swapped during
+                        # the reset, which hides the detach. Retrying with the
+                        # old speed latch waits for an idle the new device can
+                        # never show, so flip it. This is a retry like any
+                        # other, so a device that keeps changing its idle still
+                        # runs out of attempts.
+                        retry_enumeration()
+                        m.d.usb += self.low_speed.eq(~self.low_speed)
+                    with m.Elif(enum_attempt < MAX_ENUM_ATTEMPTS - 1):
                         retry_enumeration()
                     with m.Else():
                         fail(HostError.CONTROL_FAILURE)
@@ -723,6 +810,8 @@ class BoundedMouseEnumerator(Elaboratable):
                             | (self.ep0_max_packet == 32)
                             | (self.ep0_max_packet == 64)
                         )
+                        # Low Speed EP0 is exactly 8 bytes (USB 2.0 5.5.3).
+                        | (self.low_speed & (self.ep0_max_packet != 8))
                     ):
                         fail(HostError.MALFORMED_DESCRIPTOR)
                     with m.Else():
@@ -1078,7 +1167,7 @@ class BoundedMouseEnumerator(Elaboratable):
                                         m.d.usb += unsupported.eq(1)
                                     with m.Elif(ep_mps == 0):
                                         m.d.usb += malformed.eq(1)
-                                    with m.Elif(ep_mps > MAX_PACKET_SIZE):
+                                    with m.Elif(ep_mps > max_interrupt_packet):
                                         m.d.usb += unsupported.eq(1)
                                     with m.Elif(ep_interval_now == 0):
                                         m.d.usb += malformed.eq(1)
@@ -1112,7 +1201,7 @@ class BoundedMouseEnumerator(Elaboratable):
                                         (ep_addr[4:7] == 0)
                                         & (ep_addr[:4] != 0)
                                         & (ep_mps != 0)
-                                        & (ep_mps <= MAX_PACKET_SIZE)
+                                        & (ep_mps <= max_interrupt_packet)
                                         & (ep_interval_now != 0)
                                     )
                                     with m.If(out_in_bounds & ~self.out_present):
@@ -1360,6 +1449,10 @@ class BoundedMouseEnumerator(Elaboratable):
                     m.next = "POWER_OFF"
                 with m.Elif(detached):
                     go_detached()
+
+        # Each recovery judges the other speed's idle afresh.
+        with m.If(~fsm.ongoing("RESET_RECOVERY")):
+            m.d.usb += [other_idle_counter.eq(0), other_idle_held.eq(0)]
 
         # Hand the control engine to the relay once enumeration has finished.
         #
