@@ -1,6 +1,6 @@
-# hurra-cynthion
+# hurra-fpga
 
-hurra-cynthion is gateware for a [Cynthion](https://greatscottgadgets.com/cynthion/) r1.4
+hurra-fpga is gateware for a [Cynthion](https://greatscottgadgets.com/cynthion/) r1.4
 that sits between a USB HID device and a PC. The Cynthion enumerates the device on its
 TARGET-A port and presents a clone of it to the PC on AUX, with the device's own VID/PID and
 descriptors, at the same link speed. Reports pass through as they arrive. The PC's HID class
