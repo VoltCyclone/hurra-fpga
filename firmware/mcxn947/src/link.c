@@ -1105,6 +1105,20 @@ static void link_recovery_apply(void *ctx, link_recovery_op_t op)
         NVIC_DisableIRQ(EDMA_0_CH1_IRQn);
         break;
 
+    case LINK_RECOVERY_OP_SESSION_DOWN:
+        // Rung 1 voided the FPGA's map, so void ours here, not in the ISR.
+        // link_drain_rx() used to be the only place the session saw the link
+        // drop, and the ISR is masked from REQUESTS_OFF to REQUESTS_ON, which
+        // also clears any completion that came in meanwhile. A recovery the
+        // ISR never ran through left the session INJECTING on a map the FPGA
+        // had thrown away: commands were accepted and dropped, and with the
+        // same descriptors re-exported nothing ever uploaded a fresh one. The
+        // ISR is masked, so the session is ours to write. When the link comes
+        // back, the session is in WAIT_LINK and uploads a new map before
+        // link_inject_ready() is true again.
+        inj_session_set_link(&s_inj, false);
+        break;
+
     case LINK_RECOVERY_OP_WAIT_CHANNELS_IDLE: {
         uint32_t spins = 0u;
         while (((LINK_DMA->CH[LINK_DMA_CHANNEL_TX].CH_CSR |

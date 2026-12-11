@@ -173,19 +173,35 @@ uint32_t console_dropped_bytes(void);
 typedef struct {
     // As console_ops_t::write: takes what it can, never blocks.
     uint32_t (*write)(void *ctx, const uint8_t *data, uint32_t length);
+    // Milliseconds, free-running and wrapping. Times out a binary frame that
+    // stops arriving part-way (CONSOLE_CLIENT_FRAME_IDLE_MS). NULL disables
+    // the timeout.
+    uint32_t (*millis)(void *ctx);
     void *ctx;
 } console_client_ops_t;
+
+// A DE AD frame that goes this long without a byte is abandoned and the port
+// is back to text. A client writes a frame in one go, so a gap this long means
+// it stopped -- crashed, or wrote a truncated or over-long header -- and the
+// next client's commands would otherwise be swallowed as that frame's payload.
+// Text lines have no timeout: a person typing one may pause as long as they
+// like.
+#define CONSOLE_CLIENT_FRAME_IDLE_MS 100u
 
 void console_client_init(const console_client_ops_t *ops);
 
 // Feed bytes received on the client port.
 void console_client_feed(const uint8_t *data, uint32_t length);
 
-// Forward unsolicited output (button/input streams). Call after kmcmd_step().
+// Forward unsolicited output (button/input streams), and abandon a binary
+// frame that has stalled. Call after kmcmd_step().
 void console_client_poll(void);
 
 // Drop a partial line or frame, e.g. when the host closes the port.
 void console_client_reset(void);
+
+// Binary frames abandoned part-way, by timeout or by reset.
+uint32_t console_client_abandoned_frames(void);
 
 // Client-port bytes the writer refused.
 uint32_t console_client_dropped_bytes(void);

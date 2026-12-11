@@ -837,6 +837,95 @@ static void test_client_port_off_mode_and_reset(void)
     expect_client("km.MAKCU\r\n>>> ");
 }
 
+static uint32_t g_client_ms;
+
+static uint32_t client_millis(void *ctx)
+{
+    (void)ctx;
+    return g_client_ms;
+}
+
+static void setup_with_km_clock(void)
+{
+    setup_with_km();
+    g_client_ms = 0xFFFFFF00u;  // near the wrap, which the timeout must survive
+    const console_client_ops_t client_ops = {
+        .write = client_write,
+        .millis = client_millis,
+        .ctx = &g_client,
+    };
+    console_client_init(&client_ops);
+}
+
+// A frame whose header promised more than ever arrived used to keep the port
+// in payload mode for good: every later command was counted as its payload.
+static void test_client_port_abandons_a_stalled_frame(void)
+{
+    setup_with_km_clock();
+    static const uint8_t query[] = {0xDE, 0xAD, 0x00, 0x00, 0xA4};
+    client_feed_bytes(query, sizeof(query));
+    uint8_t baud_reply[32];
+    const uint32_t baud_reply_length = g_client.length;
+    assert(baud_reply_length > 0u && baud_reply_length <= sizeof(baud_reply));
+    memcpy(baud_reply, g_client.text, baud_reply_length);
+
+    // 16 bytes declared, 2 sent, then the client goes quiet.
+    static const uint8_t truncated[] = {0xDE, 0xAD, 0x10, 0x00, 0x18, 0x01, 0x02};
+    client_feed_bytes(truncated, sizeof(truncated));
+    expect_client("");
+    // Inside the window the frame is still open: these are payload.
+    g_client_ms += CONSOLE_CLIENT_FRAME_IDLE_MS - 1u;
+    client_feed("km.version()\r");
+    expect_client("");
+    assert(console_client_abandoned_frames() == 0u);
+    // A full window of silence ends it, and the next command is a command.
+    g_client_ms += CONSOLE_CLIENT_FRAME_IDLE_MS;
+    client_feed("km.version()\r");
+    expect_client("km.MAKCU\r\n>>> ");
+    assert(console_client_abandoned_frames() == 1u);
+    assert(!kmcmd_pending());
+
+    // The poll abandons it too, with no byte needed to notice.
+    client_feed_bytes(truncated, sizeof(truncated));
+    g_client_ms += CONSOLE_CLIENT_FRAME_IDLE_MS;
+    console_client_poll();
+    assert(console_client_abandoned_frames() == 2u);
+    client_feed_bytes(query, sizeof(query));
+    expect_client_bytes(baud_reply, baud_reply_length);
+
+    // An over-long declaration is still consumed while it keeps arriving,
+    // and still times out if it stops.
+    static const uint8_t huge[] = {0xDE, 0xAD, 0xFF, 0xFF, 0x18};
+    client_feed_bytes(huge, sizeof(huge));
+    g_client_ms += CONSOLE_CLIENT_FRAME_IDLE_MS;
+    client_feed_bytes(query, sizeof(query));
+    expect_client_bytes(baud_reply, baud_reply_length);
+    assert(console_client_abandoned_frames() == 3u);
+
+    // A frame split across reads inside the window is not affected.
+    client_feed_bytes(query, 3u);
+    g_client_ms += CONSOLE_CLIENT_FRAME_IDLE_MS - 1u;
+    console_client_poll();
+    client_feed_bytes(query + 3u, sizeof(query) - 3u);
+    expect_client_bytes(baud_reply, baud_reply_length);
+
+    // Closing the port drops an open frame as well.
+    client_feed_bytes(truncated, sizeof(truncated));
+    console_client_reset();
+    assert(console_client_abandoned_frames() == 4u);
+    client_feed("km.version()\r");
+    expect_client("km.MAKCU\r\n>>> ");
+    assert(console_client_abandoned_frames() == 4u);
+
+    // Text has no timeout: a line typed slowly is still one line.
+    client_feed("km.ver");
+    g_client_ms += 60u * 1000u;
+    console_client_poll();
+    client_feed("sion()\r");
+    expect_client("km.MAKCU\r\n>>> ");
+    assert(console_client_abandoned_frames() == 4u);
+}
+
 // --- the debug console's side ------------------------------------------------
 
 static void test_kmmode_accepts_each_mode_and_reports_it(void)
@@ -941,6 +1030,7 @@ int main(void)
     test_client_port_stray_bytes();
     test_client_port_streams_events();
     test_client_port_off_mode_and_reset();
+    test_client_port_abandons_a_stalled_frame();
     test_kmmode_accepts_each_mode_and_reports_it();
     test_debug_console_does_not_take_km_lines();
     test_stats_reports_km_counters();

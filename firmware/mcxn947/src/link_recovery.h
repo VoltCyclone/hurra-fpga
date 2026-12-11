@@ -62,7 +62,8 @@ bool link_recovery_required(const link_fault_t *fault);
 // must run. The mapping to the six numbered rungs, which is not one-to-one:
 //
 //   1  Drive mcu_ready LOW                     MCU_READY_LOW
-//   2  Clear ERQ; wait for ACTIVE = 0          REQUESTS_OFF, WAIT_CHANNELS_IDLE
+//   2  Clear ERQ; wait for ACTIVE = 0          REQUESTS_OFF, SESSION_DOWN,
+//                                              WAIT_CHANNELS_IDLE
 //   3  CR[RTF] and CR[RRF]; clear SR[TEF]      RESET_FIFOS
 //   4  Clear CH_CSR[DONE], rewrite the TCD     CLEAR_CHANNEL_STATE, REARM_RINGS
 //      rings, re-seed both TX buffers
@@ -73,9 +74,16 @@ bool link_recovery_required(const link_fault_t *fault);
 // timeout; rung 4 because clearing latched channel state and rewriting the
 // descriptors are separate register groups and the test asserts the FIFO reset
 // precedes both.
+//
+// SESSION_DOWN is not one of section 4's rungs. Rung 1 makes the FPGA void its
+// injection map, so the MCU's session must be voided too, and the retirement
+// ISR cannot be relied on to see the drop: it is masked from REQUESTS_OFF to
+// REQUESTS_ON. So the ladder does it, after REQUESTS_OFF has masked the ISR
+// and before anything can raise mcu_ready again.
 typedef enum {
     LINK_RECOVERY_OP_MCU_READY_LOW = 0,
     LINK_RECOVERY_OP_REQUESTS_OFF,
+    LINK_RECOVERY_OP_SESSION_DOWN,
     LINK_RECOVERY_OP_WAIT_CHANNELS_IDLE,
     LINK_RECOVERY_OP_RESET_FIFOS,
     LINK_RECOVERY_OP_CLEAR_CHANNEL_STATE,

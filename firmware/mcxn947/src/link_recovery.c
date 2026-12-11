@@ -36,6 +36,8 @@ const char *link_recovery_op_name(link_recovery_op_t op)
         return "mcu_ready=0";
     case LINK_RECOVERY_OP_REQUESTS_OFF:
         return "erq=0";
+    case LINK_RECOVERY_OP_SESSION_DOWN:
+        return "session down";
     case LINK_RECOVERY_OP_WAIT_CHANNELS_IDLE:
         return "wait active=0";
     case LINK_RECOVERY_OP_RESET_FIFOS:
