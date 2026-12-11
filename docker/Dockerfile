@@ -19,10 +19,21 @@
 # tarballs and YosysHQ uses Docker only to build it. Community images carry
 # unpinned yosys versions, which is precisely the failure this image exists to
 # prevent, so we pin the exact bundle that was validated end-to-end.
-FROM python:3.12-slim-bookworm
+#
+# Pinned by digest as well as by name, and the suite by checksum: these tools
+# write every bitstream, so neither a re-pushed base tag nor a replaced release
+# asset may reach a build. Bump the digest with
+#     docker buildx imagetools inspect python:3.12-slim-bookworm
+FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
 
 ARG OSS_CAD_SUITE_DATE=2026-09-01
 ARG OSS_CAD_SUITE_STAMP=20260901
+# SHA-256 of oss-cad-suite-linux-x64-${OSS_CAD_SUITE_STAMP}.tgz. It matches the
+# digest GitHub publishes for the release asset:
+#     gh api repos/YosysHQ/oss-cad-suite-build/releases/tags/<date> \
+#       --jq '.assets[] | select(.name|test("linux-x64")) | .digest'
+# Changing the date without changing this fails the build before extraction.
+ARG OSS_CAD_SUITE_SHA256=5fb1556cae02df9a01ebbd7d8a07d689a6d1e2cb5513235c19187cf5d41f700b
 # Consumed by the version check at the end of this file. ENV, not just ARG:
 # the check runs in a heredoc subprocess, which inherits the environment but
 # not build arguments, so an ARG alone would make --build-arg a silent no-op.
@@ -37,6 +48,7 @@ RUN apt-get update \
 
 RUN curl -fsSL -o /tmp/oss-cad-suite.tgz \
       "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/${OSS_CAD_SUITE_DATE}/oss-cad-suite-linux-x64-${OSS_CAD_SUITE_STAMP}.tgz" \
+ && echo "${OSS_CAD_SUITE_SHA256}  /tmp/oss-cad-suite.tgz" | sha256sum -c - \
  && tar -xzf /tmp/oss-cad-suite.tgz -C /opt \
  && rm /tmp/oss-cad-suite.tgz
 

@@ -10,6 +10,13 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Read-only by default. Only the toolchain job, which publishes the image,
+# gets packages: write. Every third-party action below is pinned to a full
+# commit SHA with its release in a comment; tests/test_supply_chain.py fails
+# on a bare tag, because a tag can be moved to code nobody reviewed.
+permissions:
+  contents: read
+
 jobs:
   # Everything that needs nothing but Python. This is the gate that matters:
   # the test suite is Amaranth simulation end to end and needs no hardware.
@@ -21,8 +28,8 @@ jobs:
       matrix:
         python: ["3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ matrix.python }}
           cache: pip
@@ -48,8 +55,8 @@ jobs:
     name: CH32 host unit tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
       - name: make firmware-test
@@ -61,8 +68,8 @@ jobs:
     name: CH32 firmware build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
       # Pinned xPack release, fetched directly.
@@ -109,7 +116,7 @@ jobs:
     name: Teensy test instrument build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: install arm-none-eabi-gcc
         run: |
           sudo apt-get update
@@ -133,23 +140,35 @@ jobs:
       contents: read
       packages: write
     outputs:
-      image: ${{ steps.meta.outputs.image }}
+      # name@sha256:digest of the image THIS run pushed. Consumers pull by
+      # digest, never by tag: any ref with packages: write can push a tag, and
+      # runs on different refs overlap, so a tag resolved at pull time could
+      # be another branch's image running its own synth.sh and pnr.sh.
+      image: ${{ steps.meta.outputs.name }}@${{ steps.build.outputs.digest }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      # Tagged by the build context's content, not one shared date tag, so a
+      # branch that edits docker/ publishes beside main's image instead of
+      # over it. The tag is only a label: the output above is the digest.
       - id: meta
+        env:
+          CONTEXT_HASH: ${{ hashFiles('docker/**') }}
         run: |
-          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}/ecp5-toolchain:2026-09-01" >> "$GITHUB_OUTPUT"
-      - uses: docker/build-push-action@v6
+          name="ghcr.io/${GITHUB_REPOSITORY,,}/ecp5-toolchain"
+          echo "name=${name}" >> "$GITHUB_OUTPUT"
+          echo "tag=${name}:2026-09-01-${CONTEXT_HASH:0:16}" >> "$GITHUB_OUTPUT"
+      - id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: docker
           push: true
-          tags: ${{ steps.meta.outputs.image }}
+          tags: ${{ steps.meta.outputs.tag }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -164,14 +183,14 @@ jobs:
       image: ${{ needs.toolchain.outputs.image }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: tool versions
         run: |
           yosys -V
           nextpnr-ecp5 --version
       - name: synthesise
         run: REPO="$GITHUB_WORKSPACE" OUT="$GITHUB_WORKSPACE/out" synth.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: netlist
           path: |
@@ -179,12 +198,12 @@ jobs:
             out/top.lpf
             out/top.sha256
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: netlist-sha
           path: out/top.sha256
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: synth-logs
@@ -207,19 +226,19 @@ jobs:
       matrix:
         seed: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: netlist
           path: net
       - name: place and route
         run: pnr.sh net/top.json net/top.lpf ${{ matrix.seed }} res
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: seed-${{ matrix.seed }}
           path: res/seed${{ matrix.seed }}.result.json
           if-no-files-found: error
       - name: upload bitstream (passing seeds only)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: hashFiles(format('res/seed{0}.bit', matrix.seed)) != ''
         with:
           name: bitstream-seed-${{ matrix.seed }}
@@ -241,12 +260,12 @@ jobs:
     runs-on: ubuntu-latest
     if: always()
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: seed-*
           path: results
           merge-multiple: true
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: netlist-sha
           path: sha
