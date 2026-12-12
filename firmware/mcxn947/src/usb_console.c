@@ -471,6 +471,7 @@ static uint32_t km_millis(void *ctx)
 
 static const console_client_ops_t s_client_ops = {
     .write = usb_client_write,
+    .millis = km_millis,
     .ctx = NULL,
 };
 
@@ -540,11 +541,19 @@ void usb_console_poll(void)
 
     // The client port. A MAKCU client streams commands, so its budget is
     // larger, but still bounded for the same reason.
+    // A partial line or frame belongs to whoever had the port open. It is
+    // dropped when the device is unplugged, and also when the client port is
+    // closed or opened (DTR): a client that died mid-frame and is restarted
+    // never unmounts the device, and its successor's first commands would
+    // otherwise land in the dead client's frame.
     static bool s_km_was_mounted;
+    static bool s_km_was_open;
     const bool mounted = tud_mounted();
-    if (mounted != s_km_was_mounted) {
+    const bool open = tud_cdc_n_connected(USB_CONSOLE_CDC_KM);
+    if (mounted != s_km_was_mounted || open != s_km_was_open) {
         console_client_reset();
         s_km_was_mounted = mounted;
+        s_km_was_open = open;
     }
     budget = 8u;
     while (budget-- > 0u && tud_cdc_n_available(USB_CONSOLE_CDC_KM) > 0u) {

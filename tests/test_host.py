@@ -729,14 +729,19 @@ def test_report_merge_releases_lock_when_source_drops_mid_report() -> None:
         assert ctx.get(dut.report_valid)
         assert ctx.get(dut.report_interface) == 0
 
+        assert not ctx.get(dut.report_abort)
+
         # Source 0 disconnects: buffer cleared, valid drops, no last byte seen.
         ctx.set(src0.report_valid, 0)
         ctx.set(src0.report_first, 0)
         await ctx.delay(1e-9)
         assert not ctx.get(dut.report_valid)
+        # The consumer is told, so it discards what it took of the report.
+        assert ctx.get(dut.report_abort)
 
         await ctx.tick("usb")  # ~valid[sel] releases the lock
         await ctx.delay(1e-9)
+        assert not ctx.get(dut.report_abort)  # one cycle, not a level
 
         # The merge must be free to serve a different source, not wedged on 0.
         ctx.set(src1.report_valid, 1)

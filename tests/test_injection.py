@@ -301,6 +301,128 @@ def test_sixty_four_byte_capture_and_output_are_contiguous_and_stall_stable() ->
     simulation.run()
 
 
+async def _offer_bytes(
+    ctx,
+    engine,
+    data: bytes,
+    *,
+    interface: int,
+    endpoint: int,
+    first: bool = True,
+    last: bool = True,
+) -> None:
+    """Offer ``data`` one byte per cycle, flagging first/last at its ends."""
+    ctx.set(engine.report_interface, interface)
+    ctx.set(engine.report_endpoint, endpoint)
+    for index, byte in enumerate(data):
+        ctx.set(engine.report_valid, 1)
+        ctx.set(engine.report_data, byte)
+        ctx.set(engine.report_first, first and index == 0)
+        ctx.set(engine.report_last, last and index == len(data) - 1)
+        await ctx.delay(1e-9)
+        assert ctx.get(engine.report_ready)
+        await ctx.tick("usb")
+    ctx.set(engine.report_valid, 0)
+    ctx.set(engine.report_first, 0)
+    ctx.set(engine.report_last, 0)
+
+
+async def _drain_output(ctx, engine) -> tuple[bytes, int, int]:
+    """Take one whole output report; return its bytes and its tags."""
+    await wait_for_output(ctx, engine)
+    data = bytearray()
+    interface = ctx.get(engine.output_interface)
+    endpoint = ctx.get(engine.output_endpoint)
+    ctx.set(engine.output_ready, 1)
+    for _ in range(200):
+        if ctx.get(engine.output_valid):
+            assert ctx.get(engine.output_first) == (len(data) == 0)
+            data.append(ctx.get(engine.output_data))
+            last = ctx.get(engine.output_last)
+            await ctx.tick("usb")
+            if last:
+                break
+        else:
+            await ctx.tick("usb")
+    else:
+        raise AssertionError("output report never ended")
+    ctx.set(engine.output_ready, 0)
+    return bytes(data), interface, endpoint
+
+
+async def _assert_no_output(ctx, engine, cycles: int = 200) -> None:
+    for _ in range(cycles):
+        assert not ctx.get(engine.output_valid)
+        await ctx.tick("usb")
+
+
+def test_aborted_report_fragment_never_reaches_the_next_report() -> None:
+    # A TARGET drops mid-report: the merge pulses report_abort and the next
+    # report -- here, the next session's, on another interface -- must come
+    # out whole and alone, not appended to the old fragment under its tags.
+    harness = InjectionHarness()
+    engine = harness.engine
+    simulation = Simulator(harness)
+    simulation.add_clock(1e-6, domain="usb")
+    stale = bytes([0x11, 0x22, 0x33])
+    fresh = bytes([0x01, 0x7F, 0x80, 0x05])
+
+    async def bench(ctx) -> None:
+        await _offer_bytes(ctx, engine, stale, interface=3, endpoint=1, last=False)
+        ctx.set(engine.report_abort, 1)
+        await ctx.tick("usb")
+        ctx.set(engine.report_abort, 0)
+        await _assert_no_output(ctx, engine, cycles=20)
+
+        await _offer_bytes(ctx, engine, fresh, interface=4, endpoint=2)
+        assert await _drain_output(ctx, engine) == (fresh, 4, 2)
+        await _assert_no_output(ctx, engine)
+
+    simulation.add_testbench(bench)
+    simulation.run()
+
+
+def test_first_byte_mid_capture_starts_a_new_report() -> None:
+    # Even with no abort seen, a first byte is a new report: the fragment
+    # before it is dropped and the new report keeps its own tags.
+    harness = InjectionHarness()
+    engine = harness.engine
+    simulation = Simulator(harness)
+    simulation.add_clock(1e-6, domain="usb")
+    stale = bytes([0xAA, 0xBB])
+    fresh = bytes([0x02, 0x03, 0x04])
+
+    async def bench(ctx) -> None:
+        await _offer_bytes(ctx, engine, stale, interface=3, endpoint=1, last=False)
+        await _offer_bytes(ctx, engine, fresh, interface=5, endpoint=3)
+        assert await _drain_output(ctx, engine) == (fresh, 5, 3)
+        await _assert_no_output(ctx, engine)
+
+    simulation.add_testbench(bench)
+    simulation.run()
+
+
+def test_report_longer_than_the_buffer_is_dropped_whole() -> None:
+    # 70 bytes into a 64-byte buffer: the index used to wrap and overwrite
+    # the report's head. The report is drained and dropped instead, and the
+    # next one is captured cleanly.
+    harness = InjectionHarness()
+    engine = harness.engine
+    simulation = Simulator(harness)
+    simulation.add_clock(1e-6, domain="usb")
+    oversized = bytes(range(0x40, 0x40 + 70))
+    fresh = bytes([0x09, 0x08])
+
+    async def bench(ctx) -> None:
+        await _offer_bytes(ctx, engine, oversized, interface=3, endpoint=1)
+        await _assert_no_output(ctx, engine, cycles=40)
+        await _offer_bytes(ctx, engine, fresh, interface=3, endpoint=1)
+        assert await _drain_output(ctx, engine) == (fresh, 3, 1)
+
+    simulation.add_testbench(bench)
+    simulation.run()
+
+
 def test_signed_32_bit_field_crossing_five_bytes_near_buffer_end() -> None:
     bit_offset = 59 * 8 + 7
     entry = map_entry(

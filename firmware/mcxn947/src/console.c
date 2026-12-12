@@ -566,6 +566,8 @@ static uint8_t s_frame_cmd;
 static uint32_t s_frame_expect;
 static uint32_t s_frame_got;
 static uint8_t s_frame_payload[KMCMD_FRAME_PAYLOAD_MAX];
+static uint32_t s_frame_last_ms;
+static uint32_t s_client_abandoned;
 
 static void client_emit(const uint8_t *data, uint32_t length)
 {
@@ -621,11 +623,41 @@ static void client_text_byte(uint8_t c)
     s_client_line[s_client_length++] = (char)c;
 }
 
+// Frame states are every state but text. Leaving one without dispatching is
+// the abandonment counted here.
+static void client_abandon_frame(void)
+{
+    if (s_client_state != CLIENT_TEXT) {
+        s_client_state = CLIENT_TEXT;
+        s_client_abandoned++;
+    }
+}
+
+// True once a frame has gone CONSOLE_CLIENT_FRAME_IDLE_MS without a byte. A
+// header that declares more than the client sends, or a client that dies
+// mid-frame, used to leave the framer in CLIENT_PAYLOAD for good: every later
+// command, text or binary, was counted as payload of a frame that never ended.
+static bool client_frame_stalled(uint32_t now)
+{
+    return s_client_state != CLIENT_TEXT && s_client_ops.millis != NULL &&
+           now - s_frame_last_ms >= CONSOLE_CLIENT_FRAME_IDLE_MS;
+}
+
 void console_client_feed(const uint8_t *data, uint32_t length)
 {
     if (kmcmd_mode() == KMCMD_MODE_OFF) {
         return;
     }
+    if (length == 0u) {
+        return;
+    }
+    // Checked before the bytes are taken, so a byte that arrives after the
+    // timeout starts fresh even if no poll ran in the gap.
+    const uint32_t now = s_client_ops.millis != NULL ? s_client_ops.millis(s_client_ops.ctx) : 0u;
+    if (client_frame_stalled(now)) {
+        client_abandon_frame();
+    }
+    s_frame_last_ms = now;
     for (uint32_t i = 0u; i < length; ++i) {
         const uint8_t c = data[i];
         switch (s_client_state) {
@@ -682,13 +714,21 @@ void console_client_poll(void)
     uint8_t events[KMCMD_EVENTS_MAX];
     const uint32_t n = kmcmd_take_events(events, sizeof(events));
     client_emit(events, n);
+    if (s_client_ops.millis != NULL && client_frame_stalled(s_client_ops.millis(s_client_ops.ctx))) {
+        client_abandon_frame();
+    }
 }
 
 void console_client_reset(void)
 {
-    s_client_state = CLIENT_TEXT;
+    client_abandon_frame();
     s_client_length = 0u;
     s_client_overflowed = false;
+}
+
+uint32_t console_client_abandoned_frames(void)
+{
+    return s_client_abandoned;
 }
 
 uint32_t console_client_dropped_bytes(void)
@@ -701,4 +741,5 @@ void console_client_init(const console_client_ops_t *ops)
     s_client_ops = *ops;
     s_client_dropped = 0u;
     console_client_reset();
+    s_client_abandoned = 0u;
 }

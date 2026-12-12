@@ -55,6 +55,8 @@ class ReportInjectionDataPlane(Elaboratable):
         self.report_last = Signal()
         self.report_interface = Signal(8)
         self.report_endpoint = Signal(4)
+        #: The report being streamed was dropped before its last byte.
+        self.report_abort = Signal()
 
         # Authoritative output to the clone relay.
         self.output_valid = Signal()
@@ -473,6 +475,7 @@ class ReportInjectionDataPlane(Elaboratable):
             engine.report_last.eq(self.report_last),
             engine.report_interface.eq(self.report_interface),
             engine.report_endpoint.eq(self.report_endpoint),
+            engine.report_abort.eq(self.report_abort),
             self.report_ready.eq(engine.report_ready),
             engine.sof_tick.eq(self.sof_tick),
             engine.boot_protocol.eq(self.boot_protocol),
@@ -975,6 +978,7 @@ class CynthionMouseHostTop(Elaboratable):
             injection_plane.report_last.eq(host.report_last),
             injection_plane.report_interface.eq(host.report_interface),
             injection_plane.report_endpoint.eq(host.report_endpoint),
+            injection_plane.report_abort.eq(host.report_abort),
             host.report_ready.eq(injection_plane.report_ready),
             injection_plane.output_ready.eq(device.report_ready),
             injection_plane.sof_tick.eq(host.scheduler.frame_tick),
@@ -1240,6 +1244,7 @@ def emit_host_rtlil(filename: str) -> None:
         host.report_last,
         host.report_interface,
         host.report_endpoint,
+        host.report_abort,
         host.out_flush,
         host.out_valid,
         host.out_ready,

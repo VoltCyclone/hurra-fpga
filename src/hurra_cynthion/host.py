@@ -155,6 +155,12 @@ class ReportMergeMux(Elaboratable):
     Locks onto one source at a time, streams its whole report, tags it with
     the source interface/endpoint, then advances to the next source. Only the
     locked source is offered ``report_ready``.
+
+    A locked source that drops its report before the last byte -- a
+    disconnect or a polling failure cleared its buffer -- pulses
+    ``report_abort`` for one cycle. Whatever the consumer took of that report
+    is a fragment, and must be thrown away: the next byte offered belongs to
+    another report, possibly from the next TARGET session.
     """
 
     def __init__(self, sources, interfaces, endpoints) -> None:
@@ -169,6 +175,7 @@ class ReportMergeMux(Elaboratable):
         self.report_last = Signal()
         self.report_interface = Signal(8)
         self.report_endpoint = Signal(4)
+        self.report_abort = Signal()
 
     def elaborate(self, platform) -> Module:
         del platform
@@ -194,6 +201,7 @@ class ReportMergeMux(Elaboratable):
             self.report_last.eq(locked & last_flag[sel]),
             self.report_interface.eq(interfaces[sel]),
             self.report_endpoint.eq(endpoints[sel]),
+            self.report_abort.eq(locked & ~valid[sel]),
         ]
         for k, source in enumerate(sources):
             m.d.comb += source.report_ready.eq(self.report_ready & locked & (sel == k))
@@ -213,7 +221,8 @@ class ReportMergeMux(Elaboratable):
                 # buffer was cleared by a disconnect or a polling failure. Release
                 # the lock so the pipeline cannot wedge (during normal streaming
                 # the poller holds buffer_full through the last accepted byte, so
-                # this only fires on the abnormal drop).
+                # this only fires on the abnormal drop). report_abort tells the
+                # consumer the same cycle, so it discards the fragment.
                 m.d.usb += locked.eq(0)
             with m.Elif(self.report_valid & self.report_ready & self.report_last):
                 m.d.usb += [locked.eq(0), sel.eq(Mux(sel == last, 0, sel + 1))]
@@ -317,6 +326,9 @@ class BoundedMouseHost(Elaboratable):
         self.report_last = Signal()
         self.report_interface = Signal(8)
         self.report_endpoint = Signal(4)
+        #: The report being streamed was dropped before its last byte; discard
+        #: what was taken of it. See :class:`ReportMergeMux`.
+        self.report_abort = Signal()
 
         # PC -> real device: the clone's interrupt-OUT endpoint stream, sunk
         # into the writer. ``out_ready`` stays low while a packet is held, so
@@ -562,6 +574,7 @@ class BoundedMouseHost(Elaboratable):
             self.report_last.eq(self.merge.report_last),
             self.report_interface.eq(self.merge.report_interface),
             self.report_endpoint.eq(self.merge.report_endpoint),
+            self.report_abort.eq(self.merge.report_abort),
             self.ep_count.eq(enumerator.ep_count),
         ]
         for k in range(MAX_ENDPOINTS):

@@ -63,6 +63,7 @@ static void test_ladder_order(void)
 
     const int ready_low = at(&t, LINK_RECOVERY_OP_MCU_READY_LOW);
     const int erq_off = at(&t, LINK_RECOVERY_OP_REQUESTS_OFF);
+    const int session_down = at(&t, LINK_RECOVERY_OP_SESSION_DOWN);
     const int wait_idle = at(&t, LINK_RECOVERY_OP_WAIT_CHANNELS_IDLE);
     const int fifos = at(&t, LINK_RECOVERY_OP_RESET_FIFOS);
     const int clear = at(&t, LINK_RECOVERY_OP_CLEAR_CHANNEL_STATE);
@@ -83,6 +84,18 @@ static void test_ladder_order(void)
     // request would wait on a channel that is still being fed.
     assert(erq_off < wait_idle);
     assert(ready_low < erq_off);
+
+    // The session is voided with the FPGA's map, and by the ladder itself:
+    // the retirement ISR, the only other place that reflects the link into
+    // the session, is masked from REQUESTS_OFF to REQUESTS_ON and can miss
+    // the drop entirely. So it runs once the ISR is masked, and before the
+    // ISR or mcu_ready can come back -- a session still INJECTING at that
+    // point keeps feeding commands to a map the FPGA has thrown away.
+    assert(session_down >= 0);
+    assert(ready_low < session_down);
+    assert(erq_off < session_down);
+    assert(session_down < erq_on);
+    assert(session_down < ready_high);
 
     // Rung 3: the FIFOs are reset only once both channels are quiet. Resetting
     // the transmit FIFO while the DMA is still writing TDR reintroduces exactly

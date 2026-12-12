@@ -92,6 +92,9 @@ class ReportInjectionEngine(Elaboratable):
         self.report_last = Signal()
         self.report_interface = Signal(8)
         self.report_endpoint = Signal(4)
+        #: The report being captured was dropped upstream before its last
+        #: byte. The fragment is discarded, never completed by later bytes.
+        self.report_abort = Signal()
 
         # Buffered report output to ReportRelay.
         self.output_valid = Signal()
@@ -944,34 +947,39 @@ class ReportInjectionEngine(Elaboratable):
         with m.Elif(~command_scanned):
             m.d.usb += command_scan_due.eq(1)
 
+        def start_report() -> None:
+            # Takes a report's first byte, wherever capture stands: it starts
+            # the buffer over at offset zero and latches this report's tags.
+            m.d.comb += [
+                buffer_write_address.eq(0),
+                buffer_write_data.eq(Cat(self.report_data, self.report_data)),
+                buffer_write_enable.eq(1),
+            ]
+            m.d.usb += [
+                input_index.eq(0),
+                captured_first_byte.eq(self.report_data),
+                captured_interface.eq(self.report_interface),
+                captured_endpoint.eq(self.report_endpoint),
+                # Latched once per report, so one in flight as the
+                # device changes protocol is wholly one or the other.
+                captured_boot.eq((self.boot_protocol >> self.report_endpoint)[0]),
+                transaction_stationary.eq(0),
+                transaction_suppressed.eq(0),
+            ]
+            with m.If(self.report_last):
+                m.d.usb += [
+                    report_length.eq(1),
+                    layout_query_report_id.eq(self.report_data),
+                ]
+                m.next = "QUERY_REPORT_ID_ISSUE"
+            with m.Else():
+                m.next = "CAPTURE_REST"
+
         with m.FSM(domain="usb"):
             with m.State("CAPTURE"):
                 m.d.comb += self.report_ready.eq(self.report_valid & self.report_first)
                 with m.If(self.report_valid & self.report_first):
-                    m.d.comb += [
-                        buffer_write_address.eq(0),
-                        buffer_write_data.eq(Cat(self.report_data, self.report_data)),
-                        buffer_write_enable.eq(1),
-                    ]
-                    m.d.usb += [
-                        input_index.eq(0),
-                        captured_first_byte.eq(self.report_data),
-                        captured_interface.eq(self.report_interface),
-                        captured_endpoint.eq(self.report_endpoint),
-                        # Latched once per report, so one in flight as the
-                        # device changes protocol is wholly one or the other.
-                        captured_boot.eq((self.boot_protocol >> self.report_endpoint)[0]),
-                        transaction_stationary.eq(0),
-                        transaction_suppressed.eq(0),
-                    ]
-                    with m.If(self.report_last):
-                        m.d.usb += [
-                            report_length.eq(1),
-                            layout_query_report_id.eq(self.report_data),
-                        ]
-                        m.next = "QUERY_REPORT_ID_ISSUE"
-                    with m.Else():
-                        m.next = "CAPTURE_REST"
+                    start_report()
                 with m.Elif(
                     (self.sof_tick | deferred_sof | command_scan_due)
                     & store.active_valid
@@ -1217,9 +1225,27 @@ class ReportInjectionEngine(Elaboratable):
                             stationary_fetch_index.eq(stationary_fetch_index + 1),
                         ]
 
+            # A capture only ever completes with bytes of the report it
+            # started on. The merge drops a report on a disconnect or a polling
+            # failure, and the next byte it offers starts another report --
+            # possibly the next TARGET session's. Taken as a continuation, that
+            # report's bytes reached the PC behind the old one's, under the old
+            # one's endpoint tag and report ID. So an abort discards the
+            # fragment; a first byte restarts capture whether or not an abort
+            # was seen; and a report longer than the buffer is drained and
+            # dropped, where the index used to wrap over its first bytes.
             with m.State("CAPTURE_REST"):
                 m.d.comb += self.report_ready.eq(1)
-                with m.If(self.report_valid):
+                with m.If(self.report_abort):
+                    m.next = "CAPTURE"
+                with m.Elif(self.report_valid & self.report_first):
+                    start_report()
+                with m.Elif(self.report_valid & (input_index == LIMITS["report_bytes"] - 1)):
+                    with m.If(~self.report_last):
+                        m.next = "CAPTURE_DISCARD"
+                    with m.Else():
+                        m.next = "CAPTURE"
+                with m.Elif(self.report_valid):
                     m.d.comb += [
                         buffer_write_address.eq(input_index + 1),
                         buffer_write_data.eq(Cat(self.report_data, self.report_data)),
@@ -1234,6 +1260,17 @@ class ReportInjectionEngine(Elaboratable):
                             layout_query_report_id.eq(captured_first_byte),
                         ]
                         m.next = "QUERY_REPORT_ID_ISSUE"
+
+            # The rest of an oversized report, taken and dropped so the source
+            # is not left waiting on a consumer that will never accept it.
+            with m.State("CAPTURE_DISCARD"):
+                m.d.comb += self.report_ready.eq(1)
+                with m.If(self.report_abort):
+                    m.next = "CAPTURE"
+                with m.Elif(self.report_valid & self.report_first):
+                    start_report()
+                with m.Elif(self.report_valid & self.report_last):
+                    m.next = "CAPTURE"
 
             with m.State("QUERY_REPORT_ID_ISSUE"):
                 with m.If(captured_boot):
