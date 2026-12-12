@@ -179,6 +179,10 @@ jobs:
     name: synthesise (once)
     needs: toolchain
     runs-on: ubuntu-latest
+    # The runner pulls the private toolchain image with this job's token.
+    permissions:
+      contents: read
+      packages: read
     container:
       image: ${{ needs.toolchain.outputs.image }}
     timeout-minutes: 30
@@ -218,6 +222,10 @@ jobs:
     name: "P&R seed ${{ matrix.seed }}"
     needs: [toolchain, gateware-synth]
     runs-on: ubuntu-latest
+    # The runner pulls the private toolchain image with this job's token.
+    permissions:
+      contents: read
+      packages: read
     container:
       image: ${{ needs.toolchain.outputs.image }}
     timeout-minutes: 30

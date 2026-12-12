@@ -49,6 +49,20 @@ def test_toolchain_image_is_consumed_by_digest():
         assert image.strip() == "${{ needs.toolchain.outputs.image }}", image
 
 
+def test_jobs_that_pull_the_toolchain_image_can_read_packages():
+    # The runner logs in to GHCR with the job's own token. With the
+    # read-only default, a job that pulls the private image must be granted
+    # packages: read, or the pull fails before any step runs.
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    jobs = re.split(r"^  (?=[\w-]+:$)", ci.split("\njobs:\n", 1)[1], flags=re.M)
+    pulling = [job for job in jobs if "image: ${{ needs.toolchain.outputs.image }}" in job]
+    assert pulling
+    for job in pulling:
+        assert re.search(
+            r"^    permissions:\n(?:      .*\n)*      packages: read$", job, re.M
+        ), job.splitlines()[0]
+
+
 def test_dockerfile_base_image_is_pinned_by_digest():
     froms = re.findall(r"^FROM\s+(\S+)", DOCKERFILE.read_text(), re.M)
     assert froms
